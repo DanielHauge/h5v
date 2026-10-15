@@ -28,6 +28,7 @@ pub enum InterlaceMode {
 pub enum ImageType {
     Jpeg,
     Png,
+    InferredEncoded,
     Grayscale,
     Bitmap,
     Truecolor(InterlaceMode),

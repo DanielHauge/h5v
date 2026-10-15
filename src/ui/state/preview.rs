@@ -5,7 +5,6 @@ use std::{
 };
 
 use hdf5_metno::{ByteReader, Dataset};
-use image::ImageFormat;
 use ratatui::layout::Rect;
 use ratatui_image::thread::{ResizeRequest, ThreadProtocol};
 
@@ -384,6 +383,7 @@ pub struct PreviewExpressionState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageLoadKey {
+    pub generation: u64,
     pub ds_path: String,
     pub idx: i32,
     pub window_axis: Option<ImageWindowAxis>,
@@ -459,13 +459,11 @@ impl ChartPreviewKey {
 pub struct RawImageLoadRequest {
     pub key: ImageLoadKey,
     pub reader: BufReader<ByteReader>,
-    pub format: ImageFormat,
 }
 
 pub struct VarLenImageLoadRequest {
     pub key: ImageLoadKey,
     pub dataset: Dataset,
-    pub format: ImageFormat,
 }
 
 pub struct DatasetImageLoadRequest {
@@ -476,6 +474,7 @@ pub struct DatasetImageLoadRequest {
 }
 
 pub struct ImgState {
+    pub generation: u64,
     pub protocol: Option<ThreadProtocol>,
     pub tx_resize_img: Sender<ResizeRequest>,
     pub tx_load_imgfs: Sender<RawImageLoadRequest>,
@@ -489,6 +488,7 @@ pub struct ImgState {
     pub idx_to_load: i32,
     pub idx_loaded: i32,
     pub cached_images: VecDeque<CachedImage>,
+    pub failed_images: VecDeque<(ImageLoadKey, String)>,
     pub pending_keys: HashSet<ImageLoadKey>,
 }
 
@@ -1504,12 +1504,14 @@ mod tests {
     }
 
     #[test]
-    fn image_begin_loading_retains_active_image() {
+    fn image_begin_loading_clears_stale_image() {
         let (tx_resize_img, _) = channel();
         let (tx_load_imgfs, _) = channel();
         let (tx_load_imgfsvlen, _) = channel();
         let (tx_load_img, _) = channel();
         let mut state = ImgState {
+            generation: 0,
+            failed_images: Default::default(),
             protocol: None,
             tx_resize_img,
             tx_load_imgfs,
@@ -1526,6 +1528,7 @@ mod tests {
             pending_keys: Default::default(),
         };
         let key = ImageLoadKey {
+            generation: 0,
             ds_path: "fresh".to_string(),
             idx: 2,
             window_axis: None,
@@ -1537,7 +1540,7 @@ mod tests {
 
         assert_eq!(state.ds, Some("fresh".to_string()));
         assert_eq!(state.current_key, Some(key.clone()));
-        assert_eq!(state.clipboard_image, Some(clipboard_image(7)));
+        assert!(state.clipboard_image.is_none());
         assert!(state.error.is_none());
         assert_eq!(state.idx_loaded, 2);
         assert!(state.pending_keys.contains(&key));

@@ -19,7 +19,7 @@ use crate::{
 use super::{
     attrs::HasName,
     compound::root_compound_projection,
-    meta::{CompoundFieldProjection, DatasetMeta, EnumRenderOverrides, GroupMeta},
+    meta::{CompoundFieldProjection, DatasetMeta, EnumRenderOverrides, GroupMeta, ImageType},
     model::{DatasetHandle, DatasetIdentity, DatasetMetaState, H5FNode, Node, H5F},
     ReadOpenMode, RequestedOpenMode, ResolvedOpenMode,
 };
@@ -613,22 +613,49 @@ fn build_dataset_meta(
     let total_bytes = data_bytesize * total_elems;
     let storage_required = dataset.storage_size();
     let chunk_shape = dataset.chunk();
+    let highlight_attr = if is_unsupported || compound_projection.is_some() {
+        None
+    } else {
+        dataset
+            .attr("HIGHLIGHT")
+            .ok()
+            .filter(|attr| attr.is_scalar())
+            .and_then(|attr| read_string_attr_values(&attr).ok())
+            .and_then(|values| values.into_iter().next())
+    };
     let image = if is_unsupported || compound_projection.is_some() {
         None
     } else {
-        is_image(dataset)
+        is_image(dataset).or_else(|| {
+            let encoded_bytes = match &type_descriptor {
+                TypeDescriptor::Unsigned(IntSize::U1) => !is_boolean,
+                TypeDescriptor::VarLenArray(inner) => {
+                    matches!(inner.as_ref(), TypeDescriptor::Unsigned(IntSize::U1))
+                }
+                _ => false,
+            };
+            let image_suffix = Path::new(&display_name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"]
+                        .iter()
+                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                });
+            (dataset.ndim() == 1
+                && encoded_bytes
+                && image_suffix
+                && highlight_attr
+                    .as_ref()
+                    .is_none_or(|hint| hint.trim().is_empty()))
+            .then_some(ImageType::InferredEncoded)
+        })
     };
     let filename = dataset.filename().to_string();
     let hl = if is_unsupported || compound_projection.is_some() {
         None
     } else {
-        resolve_highlight_hint(
-            dataset
-                .attr("HIGHLIGHT")
-                .ok()
-                .and_then(|a| a.read_scalar::<VarLenUnicode>().ok().map(|v| v.to_string())),
-            &display_name,
-        )
+        resolve_highlight_hint(highlight_attr, &display_name)
     };
     let enum_render_overrides = if is_unsupported {
         None
@@ -816,11 +843,371 @@ mod tests {
 
     use super::{
         build_dataset_meta, build_dataset_node, enum_render_attr_names, enumerate_group_children,
-        highlight_hint_from_name, parse_enum_color, resolve_enum_render_overrides,
-        resolve_highlight_hint, DSType, ReadOpenMode, RequestedOpenMode, ResolvedOpenMode, H5F,
+        highlight_hint_from_name, materialize_dataset_meta, parse_enum_color,
+        resolve_enum_render_overrides, resolve_highlight_hint, DSType, ReadOpenMode,
+        RequestedOpenMode, ResolvedOpenMode, H5F,
     };
-    use crate::h5f::{DatasetMetaState, H5FNode, HasName, Node};
+    use crate::h5f::{
+        DatasetHandle, DatasetIdentity, DatasetMeta, DatasetMetaState, H5FNode, HasName, ImageType,
+        Node,
+    };
     use crate::ui::render::MatrixRenderType;
+    use crate::ui::state::ContentShowMode;
+
+    fn image_meta(dataset: &hdf5_metno::Dataset, display_name: &str) -> DatasetMeta {
+        materialize_dataset_meta(
+            dataset,
+            DatasetIdentity {
+                display_name: display_name.to_string(),
+                is_link: false,
+                link_name: None,
+                path: dataset.name(),
+                is_compound_container: false,
+            },
+        )
+        .expect("materialize image metadata")
+    }
+
+    fn image_attr(dataset: &hdf5_metno::Dataset, name: &str, value: &str) {
+        dataset
+            .new_attr::<VarLenUnicode>()
+            .create(name)
+            .expect("create image metadata attribute")
+            .write_scalar(&VarLenUnicode::from_str(value).expect("encode metadata"))
+            .expect("write image metadata attribute");
+    }
+
+    #[test]
+    fn inferred_image_metadata_accepts_all_suffixes_and_case_for_encoded_storage() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for (kind, descriptor) in [
+            ("stream", TypeDescriptor::Unsigned(IntSize::U1)),
+            (
+                "frames",
+                TypeDescriptor::VarLenArray(Box::new(TypeDescriptor::Unsigned(IntSize::U1))),
+            ),
+        ] {
+            let dataset = file
+                .new_dataset_builder()
+                .empty_as(&descriptor)
+                .shape([2])
+                .create(kind)
+                .expect("create encoded storage");
+            for suffix in ["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"] {
+                for suffix in [
+                    suffix.to_string(),
+                    suffix.to_ascii_uppercase(),
+                    format!("{}{}", &suffix[..1].to_ascii_uppercase(), &suffix[1..]),
+                ] {
+                    let name = format!("photo.backup.{suffix}");
+                    let meta = image_meta(&dataset, &name);
+                    assert!(
+                        matches!(meta.image, Some(ImageType::InferredEncoded)),
+                        "{kind}: {name}"
+                    );
+                    assert_eq!(
+                        meta.hl.as_deref(),
+                        Some(suffix.to_ascii_lowercase().as_str())
+                    );
+                    let node = H5FNode::new(Node::Dataset(
+                        DatasetHandle::Loaded(dataset.clone()),
+                        DatasetMetaState::Loaded(meta),
+                    ));
+                    assert_eq!(
+                        node.content_show_modes(),
+                        vec![ContentShowMode::Matrix, ContentShowMode::Preview],
+                        "{kind}: {name}"
+                    );
+                }
+            }
+            for name in [
+                "photo",
+                "photo.png.txt",
+                "photo.png.",
+                "photo.png ",
+                "photo.svg",
+                "folder.png/photo",
+                "photo.jpgg",
+            ] {
+                assert!(image_meta(&dataset, name).image.is_none(), "{kind}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_rejects_non_encoded_shapes_and_types() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for (index, descriptor) in [
+            TypeDescriptor::Unsigned(IntSize::U1),
+            TypeDescriptor::VarLenArray(Box::new(TypeDescriptor::Unsigned(IntSize::U1))),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (shape_index, shape) in [vec![], vec![2, 2], vec![1, 2, 3]].iter().enumerate() {
+                let name = format!("shape_{index}_{shape_index}.png");
+                let dataset = file
+                    .new_dataset_builder()
+                    .empty_as(descriptor)
+                    .shape(shape.clone())
+                    .create(name.as_str())
+                    .expect("create non-stream storage");
+                assert!(image_meta(&dataset, &name).image.is_none(), "{name}");
+            }
+        }
+        for (index, descriptor) in [
+            TypeDescriptor::Integer(IntSize::U1),
+            TypeDescriptor::Unsigned(IntSize::U2),
+            TypeDescriptor::Float(hdf5_metno::types::FloatSize::U8),
+            TypeDescriptor::Boolean,
+            TypeDescriptor::Enum(sample_enum()),
+            TypeDescriptor::FixedAscii(32),
+            TypeDescriptor::FixedUnicode(32),
+            TypeDescriptor::VarLenAscii,
+            TypeDescriptor::VarLenUnicode,
+            TypeDescriptor::FixedArray(Box::new(TypeDescriptor::Unsigned(IntSize::U1)), 4),
+            TypeDescriptor::VarLenArray(Box::new(TypeDescriptor::Unsigned(IntSize::U2))),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("type_{index}.png");
+            let dataset = file
+                .new_dataset_builder()
+                .empty_as(descriptor)
+                .shape([2])
+                .create(name.as_str())
+                .expect("create non-encoded storage");
+            assert!(
+                image_meta(&dataset, &name).image.is_none(),
+                "{descriptor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_does_not_follow_path_or_base64_strings() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let strings = [
+            "/tmp/external-image.png",
+            "https://example.com/image.jpg",
+            "data:image/png;base64,iVBORw0KGgo=",
+        ]
+        .map(|s| VarLenUnicode::from_str(s).expect("encode string"));
+        let dataset = file
+            .new_dataset_builder()
+            .with_data(&strings)
+            .create("paths.png")
+            .expect("create paths");
+        assert!(image_meta(&dataset, "paths.png").image.is_none());
+        assert_eq!(
+            dataset.read_raw::<VarLenUnicode>().expect("read strings"),
+            strings
+        );
+    }
+
+    #[test]
+    fn inferred_image_metadata_respects_explicit_highlight_but_not_name_highlight() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for (index, hint) in [None, Some(""), Some(" \t "), Some(" JSON "), Some("png")]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("photo_{index}.png");
+            let dataset = file
+                .new_dataset::<u8>()
+                .shape([2])
+                .create(name.as_str())
+                .expect("create dataset");
+            if let Some(hint) = hint {
+                image_attr(&dataset, "HIGHLIGHT", hint);
+            }
+            let meta = image_meta(&dataset, &name);
+            let explicit = hint.is_some_and(|hint| !hint.trim().is_empty());
+            assert_eq!(meta.image.is_some(), !explicit, "{hint:?}");
+            assert_eq!(
+                meta.hl,
+                resolve_highlight_hint(hint.map(str::to_string), &name)
+            );
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_respects_ascii_highlight_attributes() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for (index, hint) in ["json", "   "].into_iter().enumerate() {
+            for fixed in [false, true] {
+                let name = format!("ascii_{index}_{fixed}.png");
+                let dataset = file
+                    .new_dataset::<u8>()
+                    .shape([2])
+                    .create(name.as_str())
+                    .expect("create dataset");
+                if fixed {
+                    dataset
+                        .new_attr::<hdf5_metno::types::FixedAscii<8>>()
+                        .create("HIGHLIGHT")
+                        .expect("create fixed hint")
+                        .write_scalar(
+                            &hdf5_metno::types::FixedAscii::<8>::from_ascii(hint)
+                                .expect("encode hint"),
+                        )
+                        .expect("write hint");
+                } else {
+                    dataset
+                        .new_attr::<hdf5_metno::types::VarLenAscii>()
+                        .create("HIGHLIGHT")
+                        .expect("create varlen hint")
+                        .write_scalar(
+                            &hdf5_metno::types::VarLenAscii::from_ascii(hint).expect("encode hint"),
+                        )
+                        .expect("write hint");
+                }
+                let meta = image_meta(&dataset, &name);
+                assert_eq!(meta.image.is_some(), hint.trim().is_empty(), "{name}");
+                assert_eq!(
+                    meta.hl,
+                    resolve_highlight_hint(Some(hint.to_string()), &name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_preserves_explicit_images_even_with_highlight() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for subclass in [
+            "IMAGE_JPEG",
+            "IMAGE_PNG",
+            "IMAGE_GRAYSCALE",
+            "IMAGE_BITMAP",
+            "IMAGE_TRUECOLOR",
+            "IMAGE_INDEXED",
+        ] {
+            let dataset = file
+                .new_dataset::<u8>()
+                .shape([2])
+                .create(subclass)
+                .expect("create dataset");
+            image_attr(&dataset, "CLASS", "IMAGE");
+            image_attr(&dataset, "IMAGE_SUBCLASS", subclass);
+            image_attr(&dataset, "INTERLACE_MODE", "INTERLACE_PIXEL");
+            assert_eq!(
+                std::mem::discriminant(
+                    image_meta(&dataset, "photo.gif")
+                        .image
+                        .as_ref()
+                        .expect("explicit image")
+                ),
+                std::mem::discriminant(
+                    &crate::ui::render::is_image(&dataset).expect("recognized image")
+                ),
+                "{subclass} without HIGHLIGHT"
+            );
+            image_attr(&dataset, "HIGHLIGHT", "json");
+            let meta = image_meta(&dataset, "photo.gif");
+            assert_eq!(
+                std::mem::discriminant(meta.image.as_ref().expect("explicit image")),
+                std::mem::discriminant(
+                    &crate::ui::render::is_image(&dataset).expect("recognized image")
+                ),
+                "{subclass}"
+            );
+            assert!(!matches!(meta.image, Some(ImageType::InferredEncoded)));
+            assert_eq!(meta.hl.as_deref(), Some("json"));
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_uses_link_display_name_not_target_name() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        for (target, alias, expected) in
+            [("bytes", "alias.PNG", true), ("target.png", "alias", false)]
+        {
+            file.new_dataset::<u8>()
+                .shape([2])
+                .create(target)
+                .expect("create dataset");
+            file.link_soft(&format!("/{target}"), alias)
+                .expect("create alias");
+            let mut node = H5FNode::new(
+                build_dataset_node(DSType::Linked(
+                    file.as_group().expect("root"),
+                    alias.to_string(),
+                ))
+                .expect("build node")
+                .expect("dataset node"),
+            );
+            let meta = node.ensure_dataset_meta().expect("load metadata");
+            assert_eq!(meta.image.is_some(), expected, "{alias}");
+            assert_eq!(meta.display_name, alias);
+        }
+    }
+
+    #[test]
+    fn inferred_image_metadata_rejects_compound_projections_and_unsupported_bytes() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let descriptor = TypeDescriptor::Compound(CompoundType {
+            fields: vec![CompoundField::new(
+                "photo.png",
+                TypeDescriptor::Unsigned(IntSize::U1),
+                0,
+                0,
+            )],
+            size: 1,
+        });
+        let dataset = file
+            .new_dataset_builder()
+            .empty_as(&descriptor)
+            .shape([2])
+            .create("records.png")
+            .expect("create compound");
+        let meta = image_meta(&dataset, "records.png");
+        assert!(meta.image.is_none());
+        let children = super::synthetic_compound_children(&dataset, &meta).expect("project fields");
+        assert_eq!(children.len(), 1);
+        assert!(children[0]
+            .borrow_mut()
+            .ensure_dataset_meta()
+            .expect("projected metadata")
+            .image
+            .is_none());
+        let dataset = file
+            .new_dataset::<u8>()
+            .shape([2])
+            .create("opaque.png")
+            .expect("create dataset");
+        let meta = build_dataset_meta(
+            &dataset,
+            "opaque.png".to_string(),
+            false,
+            None,
+            TypeDescriptor::Unsigned(IntSize::U1),
+            None,
+            vec![2],
+            1,
+            2,
+            Some("unsupported".to_string()),
+        )
+        .expect("opaque metadata");
+        assert!(meta.image.is_none());
+    }
 
     fn sample_enum() -> EnumType {
         EnumType {

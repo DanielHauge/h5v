@@ -605,49 +605,81 @@ pub fn render_preview(
         match &attr.image {
             Some(image_type) => {
                 match render_img(image_type, f, &area_inner, selected_node, state) {
-                    Ok(()) => {}
+                    Ok(Some(fallback_area)) => {
+                        render_image_fallback(
+                            f,
+                            &fallback_area,
+                            selected_node,
+                            state,
+                            &dataset,
+                            &attr,
+                        );
+                    }
+                    Ok(None) => {}
                     Err(e) => {
                         render_error(f, &area_inner, format!("Render img error: {}", e));
                     }
                 }
             }
             None => {
-                if matches!(attr.matrixable, Some(MatrixRenderType::Strings)) {
-                    render_direct_content_preview(
-                        f,
-                        &area_inner,
-                        selected_node,
-                        state,
-                        &dataset,
-                        &attr,
-                    );
-                } else if matches!(attr.matrixable, Some(MatrixRenderType::ByteArray)) {
-                    render_unsupported_rendering(
-                        f,
-                        &area_inner,
-                        &selected_node.node,
-                        "Preview is only supported for vlen byte arrays when image attributes are present; use Matrix mode to inspect values",
-                    );
-                } else if attr.matrixable.is_none() {
-                    render_direct_content_preview(
-                        f,
-                        &area_inner,
-                        selected_node,
-                        state,
-                        &dataset,
-                        &attr,
-                    );
-                } else {
-                    match render_chart_preview(f, &area_inner, selected_node, state) {
-                        Ok(()) => {}
-                        Err(e) => {
-                            render_error(f, &area_inner, format!("Render chart error: {}", e));
-                        }
-                    }
-                }
+                render_non_image_preview(f, &area_inner, selected_node, state, &dataset, &attr);
             }
         }
     }
+}
+
+fn render_non_image_preview(
+    f: &mut Frame,
+    area: &Rect,
+    node: &mut H5FNode,
+    state: &mut AppState,
+    dataset: &hdf5_metno::Dataset,
+    meta: &crate::h5f::DatasetMeta,
+) {
+    if matches!(meta.matrixable, Some(MatrixRenderType::Strings)) || meta.matrixable.is_none() {
+        render_direct_content_preview(f, area, node, state, dataset, meta);
+    } else if matches!(meta.matrixable, Some(MatrixRenderType::ByteArray)) {
+        render_unsupported_rendering(
+            f,
+            area,
+            &node.node,
+            "Use Matrix mode to inspect vlen byte arrays.",
+        );
+    } else if let Err(error) = render_chart_preview(f, area, node, state) {
+        render_error(f, area, format!("Render chart error: {error}"));
+    }
+}
+
+fn render_image_fallback(
+    f: &mut Frame,
+    area: &Rect,
+    node: &mut H5FNode,
+    state: &mut AppState,
+    dataset: &hdf5_metno::Dataset,
+    meta: &crate::h5f::DatasetMeta,
+) {
+    let areas =
+        ratatui::layout::Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).split(*area);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from("Image preview unavailable. Showing data instead."),
+            Line::from(state.img_state.error.as_deref().unwrap_or_default()),
+        ])
+        .style(Style::default().fg(configure::themed_color(|colors| colors.text.error)))
+        .wrap(Wrap { trim: true }),
+        areas[0],
+    );
+    // Chart pagination must not replace image-stack navigation, even on a bad frame.
+    let image_page = state.page_state.clone();
+    state.page_state = crate::ui::state::PageState {
+        idx: 0,
+        paged: crate::ui::state::PageType::Unpaged,
+        page_count: 0,
+    };
+    render_non_image_preview(f, &areas[1], node, state, dataset, meta);
+    state.page_state = image_page;
+    state.img_state.protocol = None;
+    state.img_state.clipboard_image = None;
 }
 
 fn render_direct_content_preview(
@@ -850,3 +882,7 @@ mod tests {
         assert_eq!(truncated.spans[0].style.fg, Some(Color::Yellow));
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod image_fallback_tests;

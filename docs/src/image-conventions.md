@@ -2,10 +2,12 @@
 
 ## Required attributes
 
-h5v follows the standard HDF5 image convention. A dataset must have:
+h5v follows the standard HDF5 image convention. To declare an image explicitly, a dataset must have:
 
 1. `CLASS = "IMAGE"`
 2. `IMAGE_SUBCLASS = ...`
+
+Eligible encoded byte datasets can also be detected by their filename extension without these attributes; see [Images](./images.md#raw-jpeg-and-png-payloads).
 
 Supported `IMAGE_SUBCLASS` values are:
 

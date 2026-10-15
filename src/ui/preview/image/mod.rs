@@ -5,7 +5,7 @@ use std::{
 };
 
 use hdf5_metno::{types::IntSize, Dataset};
-use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Rgb};
+use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgb};
 use ndarray::{s, Array2, Array3};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -23,15 +23,17 @@ use ratatui_image::{
 use crate::{
     data::Previewable,
     error::AppError,
-    h5f::{plot_projected, DatasetHandle, H5FNode, ImageType, InterlaceMode, Node},
+    h5f::{
+        plot_projected, DatasetHandle, DatasetMetaState, H5FNode, ImageType, InterlaceMode, Node,
+    },
     ui::{
-        app::AppEvent,
+        app::{AppEvent, ImageLoadedResult},
         page_scroll::render_position_scroll,
         preview::chart::{preview_chart_data_bounds, render_image_chart, MAX_PAGE_SIZE},
         state::{
             AppState, ChartPreviewLoadRequest, ChartPreviewSource, ClipboardImageData,
-            DatasetImageLoadRequest, ImageLoadKey, ImageWindowAxis, ImageWindowState, PageType,
-            RawImageLoadRequest, VarLenImageLoadRequest,
+            DatasetImageLoadRequest, ImageLoadKey, ImageWindowAxis, ImageWindowState, ImgState,
+            PageType, RawImageLoadRequest, VarLenImageLoadRequest,
         },
     },
 };
@@ -51,6 +53,37 @@ const IMAGE_CHROME_SCROLL_WIDTH: u16 = 2;
 const IMAGE_CHROME_STACK_HEIGHT: u16 = 1;
 const IMAGE_CHROME_WINDOW_HEIGHT: u16 = 4;
 pub(crate) const IMAGE_CACHE_CAPACITY: usize = 6;
+
+pub(crate) fn apply_image_load_result(state: &mut ImgState, result: ImageLoadedResult) -> bool {
+    match result {
+        ImageLoadedResult::Success {
+            key,
+            protocol,
+            clipboard_image,
+        } => {
+            if key.generation != state.generation {
+                return false;
+            }
+            state.pending_keys.remove(&key);
+            state.cache_image(key.clone(), clipboard_image.clone(), IMAGE_CACHE_CAPACITY);
+            if state.current_key.as_ref() == Some(&key) {
+                state.protocol = Some(protocol);
+                state.clipboard_image = Some(clipboard_image);
+                state.error = None;
+                return true;
+            }
+        }
+        ImageLoadedResult::Failure { key, message } => {
+            if key.generation != state.generation {
+                return false;
+            }
+            let is_current = state.current_key.as_ref() == Some(&key);
+            state.cache_failure(key, message);
+            return is_current;
+        }
+    }
+    false
+}
 
 fn image_text_style() -> Style {
     let mut style =
@@ -94,6 +127,16 @@ pub(crate) fn thread_protocol_from_clipboard_image(
 }
 
 fn restore_cached_image(state: &mut AppState<'_>, key: &ImageLoadKey) -> bool {
+    // Never display or copy the previous selection while this one is loading.
+    state.img_state.protocol = None;
+    state.img_state.clipboard_image = None;
+    if let Some(message) = state.img_state.cached_failure(key).map(str::to_owned) {
+        state.img_state.current_key = Some(key.clone());
+        state.img_state.ds = Some(key.ds_path.clone());
+        state.img_state.idx_loaded = key.idx;
+        state.img_state.error = Some(message);
+        return true;
+    }
     let Some(clipboard_image) = state.img_state.touch_cached_image(key) else {
         return false;
     };
@@ -121,6 +164,7 @@ fn should_skip_image_request(state: &AppState<'_>, key: &ImageLoadKey) -> bool {
     state.img_state.current_request_key().as_ref() == Some(key)
         || state.img_state.pending_keys.contains(key)
         || state.img_state.has_cached_image(key)
+        || state.img_state.cached_failure(key).is_some()
 }
 
 fn prefetched_window(window: &ImageWindowState) -> Option<ImageWindowState> {
@@ -158,6 +202,7 @@ fn schedule_dataset_image_prefetch(
         };
         (
             ImageLoadKey {
+                generation: current_key.generation,
                 ds_path: current_key.ds_path.clone(),
                 idx: next_idx,
                 window_axis: current_key.window_axis,
@@ -172,6 +217,7 @@ fn schedule_dataset_image_prefetch(
         };
         (
             ImageLoadKey {
+                generation: current_key.generation,
                 ds_path: current_key.ds_path.clone(),
                 idx: current_key.idx,
                 window_axis: Some(prefetch_window.axis),
@@ -199,7 +245,6 @@ fn schedule_dataset_image_prefetch(
 fn schedule_varlen_image_prefetch(
     state: &mut AppState<'_>,
     ds: &Dataset,
-    format: ImageFormat,
     current_key: &ImageLoadKey,
     frame_count: i32,
 ) -> Result<(), AppError> {
@@ -214,6 +259,7 @@ fn schedule_varlen_image_prefetch(
         return Ok(());
     };
     let prefetch_key = ImageLoadKey {
+        generation: current_key.generation,
         ds_path: current_key.ds_path.clone(),
         idx: next_idx,
         window_axis: None,
@@ -230,7 +276,6 @@ fn schedule_varlen_image_prefetch(
         .send(VarLenImageLoadRequest {
             key: prefetch_key,
             dataset: ds.clone(),
-            format,
         })?;
     Ok(())
 }
@@ -523,6 +568,7 @@ fn render_image_chrome(
     Ok(content_areas[1])
 }
 
+/// Returns the image content area when normal data should be shown instead.
 pub fn render_img(
     image_type: &ImageType,
     f: &mut Frame,
@@ -530,23 +576,19 @@ pub fn render_img(
     // node: &Node,
     selected_node_refc: &mut H5FNode,
     state: &mut AppState,
-) -> Result<(), AppError> {
+) -> Result<Option<Rect>, AppError> {
     let node = &selected_node_refc.node;
     match image_type {
-        ImageType::Jpeg => {
+        ImageType::Jpeg | ImageType::Png | ImageType::InferredEncoded => {
             state.img_state.window = None;
-            render_raw_img(f, area, node, state, ImageFormat::Jpeg)
-        }
-        ImageType::Png => {
-            state.img_state.window = None;
-            render_raw_img(f, area, node, state, ImageFormat::Png)
+            render_raw_img(f, area, node, state)
         }
         ImageType::Truecolor(m) => {
             render_ds_img(f, area, node, state, ImageType::Truecolor(m.clone()))
         }
         ImageType::Grayscale => render_ds_img(f, area, node, state, ImageType::Grayscale),
         ImageType::Bitmap => render_ds_img(f, area, node, state, ImageType::Bitmap),
-        _ => render_unsupported_image_format(f, area, node),
+        _ => render_unsupported_image_format(f, area, node).map(|()| None),
     }
 }
 
@@ -575,10 +617,10 @@ fn render_ds_img(
     selected_node: &Node,
     state: &mut AppState,
     img_type: ImageType,
-) -> Result<(), AppError> {
+) -> Result<Option<Rect>, AppError> {
     let (ds, _) = match selected_node {
         Node::Dataset(DatasetHandle::Loaded(ds), attr) => (ds, attr),
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let ds_path = ds.name();
     let frame_count = dataset_image_dims(&img_type, ds)
@@ -617,6 +659,7 @@ fn render_ds_img(
     state.img_state.window = desired_window.clone();
 
     let desired_key = ImageLoadKey {
+        generation: state.img_state.generation,
         ds_path: ds_path.clone(),
         idx: state.img_state.idx_to_load,
         window_axis: desired_window.as_ref().map(|window| window.axis),
@@ -634,29 +677,23 @@ fn render_ds_img(
         desired_window.as_ref(),
         !image_loaded || state.img_state.pending_keys.contains(&desired_key),
     )?;
+    if image_loaded && state.img_state.error.is_some() {
+        return Ok(Some(render_area));
+    }
     if state.should_debounce_preview(selected_node) {
-        if !state.img_state.pending_keys.contains(&desired_key) {
+        if image_loaded && !state.img_state.pending_keys.contains(&desired_key) {
             if let Some(ref mut protocol) = state.img_state.protocol {
                 let image_widget =
                     StatefulImage::default().resize(Resize::Scale(Some(FilterType::Triangle)));
                 f.render_stateful_widget(image_widget, render_area, protocol);
             }
         }
-        return Ok(());
+        return Ok(None);
     }
 
     match image_loaded {
         true => {
-            if let Some(e) = &state.img_state.error {
-                let error_msg = format!("Error loading image: {}", e);
-                f.render_widget(
-                    Paragraph::new(error_msg).style(
-                        Style::default()
-                            .fg(crate::configure::themed_color(|colors| colors.text.error)),
-                    ),
-                    render_area,
-                );
-            } else if !state.img_state.pending_keys.contains(&desired_key) {
+            if !state.img_state.pending_keys.contains(&desired_key) {
                 if let Some(ref mut protocol) = state.img_state.protocol {
                     let image_widget =
                         StatefulImage::default().resize(Resize::Scale(Some(FilterType::Triangle)));
@@ -673,9 +710,13 @@ fn render_ds_img(
             }
         }
         false => {
+            let already_pending = state.img_state.pending_keys.contains(&desired_key);
             state
                 .img_state
                 .begin_loading(desired_key.clone(), state.img_state.idx_to_load);
+            if already_pending {
+                return Ok(None);
+            }
             state.img_state.tx_load_img.send(DatasetImageLoadRequest {
                 key: desired_key,
                 dataset: ds.clone(),
@@ -685,7 +726,7 @@ fn render_ds_img(
         }
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn render_raw_img(
@@ -693,13 +734,12 @@ fn render_raw_img(
     area: &Rect,
     selected_node: &Node,
     state: &mut AppState,
-    img_format: ImageFormat,
-) -> Result<(), AppError> {
-    let (ds, _) = match selected_node {
-        Node::Dataset(DatasetHandle::Loaded(ds), attr) => (ds, attr),
-        _ => return Ok(()),
+) -> Result<Option<Rect>, AppError> {
+    let (ds, meta) = match selected_node {
+        Node::Dataset(DatasetHandle::Loaded(ds), DatasetMetaState::Loaded(meta)) => (ds, meta),
+        _ => return Ok(None),
     };
-    let typedesc = ds.dtype()?.to_descriptor()?;
+    let typedesc = meta.type_descriptor.clone();
     let varlen_frame_count = raw_image_frame_count(ds, &typedesc);
     let has_stack = matches!(varlen_frame_count, Some(frame_count) if frame_count > 1);
     if let Some(frame_count) = varlen_frame_count {
@@ -729,6 +769,7 @@ fn render_raw_img(
     }
 
     let desired_key = ImageLoadKey {
+        generation: state.img_state.generation,
         ds_path: ds.name(),
         idx: state.img_state.idx_to_load,
         window_axis: None,
@@ -752,8 +793,12 @@ fn render_raw_img(
         *area
     };
 
+    if image_loaded && state.img_state.error.is_some() {
+        return Ok(Some(render_area));
+    }
+
     if state.should_debounce_preview(selected_node) {
-        if !state.img_state.pending_keys.contains(&desired_key) {
+        if image_loaded && !state.img_state.pending_keys.contains(&desired_key) {
             if let Some(ref mut protocol) = state.img_state.protocol {
                 let image_widget =
                     StatefulImage::new().resize(Resize::Scale(Some(FilterType::Triangle)));
@@ -762,58 +807,51 @@ fn render_raw_img(
         }
         if image_loaded && !state.img_state.pending_keys.contains(&desired_key) {
             if let Some(frame_count) = varlen_frame_count {
-                schedule_varlen_image_prefetch(state, ds, img_format, &desired_key, frame_count)?;
+                schedule_varlen_image_prefetch(state, ds, &desired_key, frame_count)?;
             }
         }
-        return Ok(());
+        return Ok(None);
     }
 
     match image_loaded {
-        true => match state.img_state.error {
-            Some(ref e) => {
-                let error_msg = format!("Error loading image - {}", e);
-                f.render_widget(
-                    Paragraph::new(error_msg).style(
-                        Style::default()
-                            .fg(crate::configure::themed_color(|colors| colors.text.error)),
-                    ),
-                    render_area,
-                );
-            }
-            None => {
-                if !state.img_state.pending_keys.contains(&desired_key) {
-                    if let Some(ref mut protocol) = state.img_state.protocol {
-                        let image_widget =
-                            StatefulImage::new().resize(Resize::Scale(Some(FilterType::Triangle)));
-                        f.render_stateful_widget(image_widget, render_area, protocol);
-                    }
+        true => {
+            if !state.img_state.pending_keys.contains(&desired_key) {
+                if let Some(ref mut protocol) = state.img_state.protocol {
+                    let image_widget =
+                        StatefulImage::new().resize(Resize::Scale(Some(FilterType::Triangle)));
+                    f.render_stateful_widget(image_widget, render_area, protocol);
                 }
                 if let Some(frame_count) = varlen_frame_count {
-                    schedule_varlen_image_prefetch(
-                        state,
-                        ds,
-                        img_format,
-                        &desired_key,
-                        frame_count,
-                    )?;
+                    schedule_varlen_image_prefetch(state, ds, &desired_key, frame_count)?;
                 }
             }
-        },
+        }
         false => {
+            let already_pending = state.img_state.pending_keys.contains(&desired_key);
+            state
+                .img_state
+                .begin_loading(desired_key.clone(), state.img_state.idx_to_load);
+            if already_pending {
+                return Ok(None);
+            }
             state.img_state.error = None;
             state.img_state.ds = Some(ds.name());
             match typedesc {
                 hdf5_metno::types::TypeDescriptor::Unsigned(IntSize::U1) => {
-                    let ds_reader = ds.as_byte_reader()?;
+                    let ds_reader = match ds.as_byte_reader() {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            state
+                                .img_state
+                                .cache_failure(desired_key, error.to_string());
+                            return Ok(Some(render_area));
+                        }
+                    };
                     state.page_state.paged = PageType::Unpaged;
-                    state
-                        .img_state
-                        .begin_loading(desired_key.clone(), state.img_state.idx_to_load);
                     let ds_buffered = BufReader::new(ds_reader);
                     state.img_state.tx_load_imgfs.send(RawImageLoadRequest {
                         key: desired_key,
                         reader: ds_buffered,
-                        format: img_format,
                     })?;
                 }
                 hdf5_metno::types::TypeDescriptor::VarLenArray(arr_type) => {
@@ -823,14 +861,10 @@ fn render_raw_img(
                     ) {
                         state
                             .img_state
-                            .begin_loading(desired_key.clone(), state.img_state.idx_to_load);
-                        state
-                            .img_state
                             .tx_load_imgfsvlen
                             .send(VarLenImageLoadRequest {
                                 key: desired_key,
                                 dataset: ds.clone(),
-                                format: img_format,
                             })?;
                     }
                 }
@@ -838,11 +872,11 @@ fn render_raw_img(
                     state.img_state.error = Some("Unsupported image format".to_string());
                     let error_msg = format!("Unsupported image format for dataset: {}", ds.name());
                     f.render_widget(error_msg, *area);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(None)
 }

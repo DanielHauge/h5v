@@ -4,6 +4,45 @@ use super::{
 };
 
 impl ImgState {
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.protocol = None;
+        self.clipboard_image = None;
+        self.ds = None;
+        self.current_key = None;
+        self.window = None;
+        self.error = None;
+        self.cached_images.clear();
+        self.failed_images.clear();
+        self.pending_keys.clear();
+    }
+
+    pub fn cached_failure(&self, key: &ImageLoadKey) -> Option<&str> {
+        self.failed_images
+            .iter()
+            .find(|(failed_key, _)| failed_key == key)
+            .map(|(_, message)| message.as_str())
+    }
+
+    pub fn cache_failure(&mut self, key: ImageLoadKey, message: String) {
+        if key.generation != self.generation {
+            return;
+        }
+        self.pending_keys.remove(&key);
+        self.cached_images.retain(|entry| entry.key != key);
+        self.failed_images
+            .retain(|(failed_key, _)| failed_key != &key);
+        self.failed_images.push_back((key.clone(), message.clone()));
+        while self.failed_images.len() > 12 {
+            self.failed_images.pop_front();
+        }
+        if self.current_key.as_ref() == Some(&key) {
+            self.protocol = None;
+            self.clipboard_image = None;
+            self.error = Some(message);
+        }
+    }
+
     pub fn current_request_key(&self) -> Option<ImageLoadKey> {
         self.current_key.clone()
     }
@@ -29,6 +68,11 @@ impl ImgState {
         clipboard_image: ClipboardImageData,
         capacity: usize,
     ) {
+        if key.generation != self.generation {
+            return;
+        }
+        self.failed_images
+            .retain(|(failed_key, _)| failed_key != &key);
         self.cached_images.retain(|entry| entry.key != key);
         self.cached_images.push_back(CachedImage {
             key,
@@ -40,6 +84,8 @@ impl ImgState {
     }
 
     pub fn begin_loading(&mut self, key: ImageLoadKey, idx_loaded: i32) {
+        self.protocol = None;
+        self.clipboard_image = None;
         self.error = None;
         self.ds = Some(key.ds_path.clone());
         self.current_key = Some(key.clone());

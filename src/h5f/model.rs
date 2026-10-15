@@ -391,7 +391,9 @@ impl H5FNode {
                             result.push(ContentShowMode::Preview);
                         }
                         MatrixRenderType::ByteArray => {
-                            if dataset_meta.shape.iter().any(|x| *x > 1) {
+                            if dataset_meta.image.is_some()
+                                || dataset_meta.shape.iter().any(|x| *x > 1)
+                            {
                                 result.push(ContentShowMode::Matrix);
                             }
                             if dataset_meta.image.is_some()
@@ -704,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_value_varlen_byte_arrays_are_matrix_only_without_image_attrs() {
+    fn varlen_byte_array_modes_include_matrix_for_single_frame_images() {
         let _guard = crate::test_support::hdf5_test_guard();
         let temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
         let file = hdf5_metno::File::create(temp.path()).expect("failed to create hdf5 file");
@@ -713,7 +715,7 @@ mod tests {
             .with_data(&[1_i16, 2_i16])
             .create("values")
             .expect("failed to create dataset");
-        let node = H5FNode::new(Node::Dataset(
+        let mut node = H5FNode::new(Node::Dataset(
             DatasetHandle::Loaded(dataset),
             DatasetMetaState::Loaded(DatasetMeta {
                 link_name: None,
@@ -742,6 +744,45 @@ mod tests {
         ));
 
         assert_eq!(node.content_show_modes(), vec![ContentShowMode::Matrix]);
+
+        let Node::Dataset(_, DatasetMetaState::Loaded(meta)) = &mut node.node else {
+            panic!("expected loaded dataset");
+        };
+        meta.image = Some(crate::h5f::ImageType::InferredEncoded);
+        assert_eq!(
+            node.content_show_modes(),
+            vec![ContentShowMode::Matrix, ContentShowMode::Preview]
+        );
+
+        let Node::Dataset(_, DatasetMetaState::Loaded(meta)) = &mut node.node else {
+            panic!("expected loaded dataset");
+        };
+        meta.shape = vec![1];
+        assert_eq!(
+            node.content_show_modes(),
+            vec![ContentShowMode::Matrix, ContentShowMode::Preview]
+        );
+
+        let Node::Dataset(_, DatasetMetaState::Loaded(meta)) = &mut node.node else {
+            panic!("expected loaded dataset");
+        };
+        meta.image = Some(crate::h5f::ImageType::Png);
+        assert_eq!(
+            node.content_show_modes(),
+            vec![ContentShowMode::Matrix, ContentShowMode::Preview]
+        );
+
+        let Node::Dataset(_, DatasetMetaState::Loaded(meta)) = &mut node.node else {
+            panic!("expected loaded dataset");
+        };
+        meta.image = None;
+        assert_eq!(node.content_show_modes(), vec![ContentShowMode::Preview]);
+
+        let Node::Dataset(_, DatasetMetaState::Loaded(meta)) = &mut node.node else {
+            panic!("expected loaded dataset");
+        };
+        meta.shape = vec![1, 1];
+        assert_eq!(node.content_show_modes(), vec![ContentShowMode::Preview]);
     }
 
     #[test]

@@ -110,16 +110,9 @@ fn clear_preview_state(state: &mut AppState<'_>, snapshot: &ReloadSnapshot) {
     state.clear_preview_debounce();
     state.page_state = snapshot.page_state.clone();
     state.matrix_view_state = snapshot.matrix_view_state.clone();
-    state.img_state.protocol = None;
-    state.img_state.clipboard_image = None;
-    state.img_state.ds = None;
-    state.img_state.current_key = None;
-    state.img_state.window = None;
+    state.img_state.invalidate();
     state.img_state.idx_loaded = -1;
     state.img_state.idx_to_load = snapshot.img_idx_to_load;
-    state.img_state.error = None;
-    state.img_state.cached_images.clear();
-    state.img_state.pending_keys.clear();
     state.chart_preview_state.ds_loaded = None;
     state.chart_preview_state.protocol = None;
     state.chart_preview_state.clipboard_image = None;
@@ -259,4 +252,32 @@ pub(super) fn reload_current_file(state: &mut AppState<'_>, write: bool) -> Resu
         h5f::ResolvedOpenMode::ReadSnapshot => "Reloaded snapshot from source file".to_string(),
         h5f::ResolvedOpenMode::ReadOnly => "Reloaded file".to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn image_fallback_reload_clears_failures_and_advances_generation() {
+        use crate::ui::{state::ImageLoadKey, test_support::renderer_state};
+        let mut state = renderer_state();
+        let key = ImageLoadKey {
+            generation: 0,
+            ds_path: "/image.png".into(),
+            idx: 2,
+            window_axis: None,
+            window_start: 0,
+            window_len: 0,
+        };
+        state.img_state.idx_to_load = 2;
+        state.img_state.begin_loading(key.clone(), 2);
+        state.img_state.cache_failure(key, "bad frame".into());
+        let snapshot = super::snapshot_reload_state(&state);
+        super::clear_preview_state(&mut state, &snapshot);
+        assert_eq!(state.img_state.generation, 1);
+        assert_eq!(state.img_state.idx_to_load, 2);
+        assert!(state.img_state.failed_images.is_empty());
+        assert!(state.img_state.pending_keys.is_empty());
+        assert!(state.img_state.current_key.is_none());
+        assert!(state.img_state.error.is_none());
+    }
 }

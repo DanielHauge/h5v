@@ -3,6 +3,8 @@ use crate::ui::perf;
 use ratatui::layout::Size;
 use ratatui_image::ResizeEncodeRender;
 
+mod bounded;
+
 pub(crate) fn handle_image_resize(tx_events: Sender<AppEvent>) -> Sender<ResizeRequest> {
     let (tx_worker, rx_worker) = channel::<ResizeRequest>();
 
@@ -229,7 +231,7 @@ pub(crate) fn handle_imagefs_load(
             while let Ok(queued) = rx_load.try_recv() {
                 req = queued;
             }
-            match image::load(req.reader, req.format) {
+            match bounded::decode_reader(req.reader) {
                 Ok(dyn_img) => {
                     let clipboard_image = clipboard_image_from_dynamic(&dyn_img);
                     let stateful_protocol = picker.new_resize_protocol(dyn_img);
@@ -259,45 +261,15 @@ pub(crate) fn handle_imagefsvlen_load(
             while let Ok(queued) = rx_load.try_recv() {
                 req = queued;
             }
-            let requested_frame_idx = req.key.idx;
-            let frame_count = req.dataset.shape().first().copied().unwrap_or_default();
-            let frame_idx = requested_frame_idx as usize;
-            if frame_idx >= frame_count {
-                send_image_failure(
-                    &tx_events,
-                    req.key,
-                    format!(
-                        "Varlen image index {} is out of bounds for {} frame(s)",
-                        requested_frame_idx, frame_count
-                    ),
-                );
-                continue;
-            }
-            let data = match req
-                .dataset
-                .read_slice_1d::<hdf5_metno::types::VarLenArray<u8>, _>(
-                    s![frame_idx..frame_idx + 1],
-                ) {
-                Ok(d) => {
-                    let Some(bytes) = d.first() else {
-                        send_image_failure(
-                            &tx_events,
-                            req.key,
-                            "Varlen image frame selection returned no data",
-                        );
-                        continue;
-                    };
-                    bytes.as_slice().to_vec()
-                }
+            let data = match bounded::read_vlen_frame(&req.dataset, req.key.idx) {
+                Ok(data) => data,
                 Err(e) => {
                     send_image_failure(&tx_events, req.key, e.to_string());
                     continue;
                 }
             };
 
-            let cursor = std::io::Cursor::new(data);
-            let data = BufReader::new(cursor);
-            match image::load(data, req.format) {
+            match bounded::decode_bytes(&data) {
                 Ok(dyn_img) => {
                     let clipboard_image = clipboard_image_from_dynamic(&dyn_img);
                     let stateful_protocol = picker.new_resize_protocol(dyn_img);
@@ -362,6 +334,26 @@ pub(crate) fn handle_image_load(
             }
             let key = req.key.clone();
             let window = req.window.as_ref();
+            let dimensions = req
+                .dataset
+                .dtype()
+                .map_err(|e| e.to_string())
+                .and_then(|dtype| {
+                    bounded::raw_selection_dimensions(
+                        &req.dataset.shape(),
+                        &req.image_type,
+                        key.idx,
+                        window,
+                        dtype.size(),
+                    )
+                });
+            let (image_width, image_height) = match dimensions {
+                Ok(dimensions) => dimensions,
+                Err(error) => {
+                    send_image_failure(&tx_events, key, error);
+                    continue;
+                }
+            };
             match req.image_type {
                 ImageType::Grayscale => {
                     let shape = req.dataset.shape();
@@ -725,7 +717,7 @@ pub(crate) fn handle_image_load(
                     };
 
                     let shape = data.shape();
-                    let mut image_buffer = image::RgbaImage::new(shape[1] as u32, shape[0] as u32);
+                    let mut image_buffer = image::RgbaImage::new(image_width, image_height);
                     match interlace {
                         InterlaceMode::Pixel => {
                             for i in 0..shape[1] {

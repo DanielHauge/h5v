@@ -421,7 +421,25 @@ fn copy_preview_content(state: &mut AppState<'_>) -> Result<EventResult, AppErro
                 false,
             ));
         }
-        if state.img_state.ds.as_deref() != Some(ds_path.as_str()) {
+        if !state.img_state.current_key.as_ref().is_some_and(|key| {
+            key.generation == state.img_state.generation
+                && key.ds_path == ds_path
+                && key.idx == state.img_state.idx_to_load
+                && key.window_axis == state.img_state.window.as_ref().map(|window| window.axis)
+                && key.window_start
+                    == state
+                        .img_state
+                        .window
+                        .as_ref()
+                        .map_or(0, |window| window.start)
+                && key.window_len
+                    == state
+                        .img_state
+                        .window
+                        .as_ref()
+                        .map_or(0, |window| window.len)
+                && !state.img_state.pending_keys.contains(key)
+        }) {
             return Ok(EventResult::Toast(
                 AppToast::Warning("Image preview is still loading".to_string()),
                 false,
@@ -520,6 +538,64 @@ mod tests {
         assert_eq!(histogram_history_direction(KeyCode::PageUp), Some(true));
         assert_eq!(histogram_history_direction(KeyCode::PageDown), Some(false));
         assert_eq!(histogram_history_direction(KeyCode::Home), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn image_copy_rejects_stale_frame_pending_image_and_failed_fallback() {
+        use super::{copy_preview_content, EventResult};
+        use crate::ui::{
+            state::{AppToast, ClipboardImageData, ImageLoadKey},
+            test_support::{dataset_node, renderer_state},
+            tree_view::TreeItem,
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5_metno::File::create(temp.path()).unwrap();
+        let dataset = file
+            .new_dataset_builder()
+            .with_data(&[1_u8, 2, 3])
+            .create("frames.png")
+            .unwrap();
+        let mut state = renderer_state();
+        state.treeview.push(TreeItem {
+            node: Rc::new(RefCell::new(dataset_node(&dataset))),
+            parent: None,
+            load_more: false,
+            line: Default::default(),
+        });
+        let key = ImageLoadKey {
+            generation: 0,
+            ds_path: dataset.name(),
+            idx: 0,
+            window_axis: None,
+            window_start: 0,
+            window_len: 0,
+        };
+        state.img_state.ds = Some(dataset.name());
+        state.img_state.current_key = Some(key.clone());
+        state.img_state.clipboard_image = Some(ClipboardImageData {
+            width: 1,
+            height: 1,
+            bytes: vec![0, 0, 0, 255],
+        });
+        state.img_state.idx_to_load = 1;
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
+        );
+        state.img_state.idx_to_load = 0;
+        state.img_state.pending_keys.insert(key.clone());
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
+        );
+        state
+            .img_state
+            .cache_failure(key, "Unable to decode image".into());
+        assert!(state.img_state.clipboard_image.is_none());
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Unable to decode image")
+        );
     }
 }
 
@@ -717,11 +793,7 @@ fn apply_content_edit_request(
     state.chart_preview_state.pending_key = None;
     state.chart_preview_state.cached_previews.clear();
     state.chart_preview_state.reset_viewport();
-    state.img_state.ds = None;
-    state.img_state.current_key = None;
-    state.img_state.protocol = None;
-    state.img_state.clipboard_image = None;
-    state.img_state.error = None;
+    state.img_state.invalidate();
     state.heatmap_viewport_region = None;
     state.heatmap_region = None;
     state.heatmap_render.current_key = None;

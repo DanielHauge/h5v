@@ -28,6 +28,7 @@ impl AppState<'_> {
         let _ = rx.recv();
     }
     pub fn invalidate_selected_navigation_data(&mut self) {
+        self.img_state.invalidate();
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.pending_navigation_request = None;
         self.content_preview_state.pending_key = None;

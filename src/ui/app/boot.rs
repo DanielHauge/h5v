@@ -138,6 +138,8 @@ pub(super) fn prepare_app<'a>(
     let tx_content_preview = handle_content_preview_load(tx_events.clone());
 
     let img_state = ImgState {
+        generation: 0,
+        failed_images: Default::default(),
         protocol: None,
         tx_resize_img,
         tx_load_imgfs,

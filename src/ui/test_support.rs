@@ -79,6 +79,8 @@ pub(super) fn renderer_state() -> AppState<'static> {
         preview_debounce_path: None,
         content_mode: ContentShowMode::Preview.handle(),
         img_state: ImgState {
+            generation: 0,
+            failed_images: Default::default(),
             protocol: None,
             tx_resize_img: disconnected_sender(),
             tx_load_imgfs: disconnected_sender(),

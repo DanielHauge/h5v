@@ -23,7 +23,7 @@ use crate::{
         heatmap::HEATMAP_CACHE_CAPACITY,
         input::{handle_input_event, EventResult},
         mchart::{MultiChartLoadKind, MultiChartLoadResult},
-        preview::image::{ImageResizeResult, IMAGE_CACHE_CAPACITY},
+        preview::image::{apply_image_load_result, ImageResizeResult},
         state::{
             self, AppState, AppToast, ContentShowMode, PreviewExpressionResult,
             CHART_PREVIEW_CACHE_CAPACITY,
@@ -45,8 +45,7 @@ use super::{
     render::{draw_app_frame, render_error},
     terminal_cell_size,
     update::spawn_update_check,
-    AppEvent, ChartPreviewLoadedResult, HeatmapLoadedResult, ImageLoadedResult,
-    NavigationLoadResult, TreeLoadResult,
+    AppEvent, ChartPreviewLoadedResult, HeatmapLoadedResult, NavigationLoadResult, TreeLoadResult,
 };
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -106,12 +105,7 @@ fn refresh_image_cell_metrics(
 
     state.image_cell_size = cell_size;
     state.multi_chart.set_picker(picker.clone());
-    state.img_state.protocol = None;
-    state.img_state.clipboard_image = None;
-    state.img_state.current_key = None;
-    state.img_state.window = None;
-    state.img_state.cached_images.clear();
-    state.img_state.pending_keys.clear();
+    state.img_state.invalidate();
     state.chart_preview_state.invalidate_render();
     state.heatmap_render.cached_pages.clear();
     state.heatmap_render.current_key = None;
@@ -674,39 +668,16 @@ pub(super) fn main_recover_loop(
                     }
                 }
                 ImageResizeResult::Error(error) => {
-                    state.img_state.error = Some(format!("Error resizing image: {error}"));
+                    // Resize errors carry no image key; an old resize must not mark a
+                    // newer selection (or a reloaded dataset) as a failed image.
+                    log_error(format!("Error resizing image: {error}"));
+                }
+            },
+            AppEvent::ImageLoad(img_load) => {
+                if apply_image_load_result(&mut state.img_state, img_load) {
                     redraw(terminal, &mut state, new_version.as_deref())?;
                 }
-            },
-            AppEvent::ImageLoad(img_load) => match img_load {
-                ImageLoadedResult::Success {
-                    key,
-                    protocol,
-                    clipboard_image,
-                } => {
-                    state.img_state.pending_keys.remove(&key);
-                    state.img_state.cache_image(
-                        key.clone(),
-                        clipboard_image.clone(),
-                        IMAGE_CACHE_CAPACITY,
-                    );
-                    if state.img_state.current_request_key() == Some(key) {
-                        state.img_state.protocol = Some(protocol);
-                        state.img_state.clipboard_image = Some(clipboard_image);
-                        state.img_state.error = None;
-                        redraw(terminal, &mut state, new_version.as_deref())?;
-                    }
-                }
-                ImageLoadedResult::Failure { key, message } => {
-                    state.img_state.pending_keys.remove(&key);
-                    if state.img_state.current_request_key() == Some(key) {
-                        state.img_state.protocol = None;
-                        state.img_state.clipboard_image = None;
-                        state.img_state.error = Some(message);
-                        redraw(terminal, &mut state, new_version.as_deref())?;
-                    }
-                }
-            },
+            }
             AppEvent::PreviewExpression(result) => {
                 match result {
                     PreviewExpressionResult::Success { key, data_preview } => {
