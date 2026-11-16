@@ -1,0 +1,131 @@
+%YAML 1.2
+---
+# Original, self-contained TOML 1.0 highlighting grammar for h5v.
+name: TOML
+file_extensions: [toml]
+scope: source.toml
+contexts:
+  main:
+    - include: comments
+    - match: '^\s*(\[\[?)'
+      captures:
+        1: punctuation.section.brackets.begin.toml
+      push: section
+    - include: keys
+    - match: '='
+      scope: keyword.operator.assignment.toml
+      push: value
+
+  comments:
+    - match: '#[^\n]*'
+      scope: comment.line.number-sign.toml
+
+  keys:
+    - match: '"(?:[^"\\\n]|\\.)*"|''[^''\n]*''|[A-Za-z0-9_-]+'
+      scope: entity.name.tag.toml
+    - match: '\.'
+      scope: punctuation.separator.dot.toml
+
+  section:
+    - meta_scope: entity.name.section.toml
+    - match: '\]\]?'
+      scope: punctuation.section.brackets.end.toml
+      pop: true
+    - include: keys
+    - match: '\n'
+      pop: true
+
+  value:
+    - include: comments
+    - include: values
+    - match: '\n'
+      pop: true
+
+  values:
+    - include: strings
+    - match: '\b(?:true|false)\b'
+      scope: constant.language.boolean.toml
+    - match: '\b(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b'
+      scope: constant.other.datetime.toml
+    - match: '(?<![\w.])[+-]?(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|(?:\d[\d_]*)(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?|inf|nan)(?![\w.])'
+      scope: constant.numeric.toml
+    - match: '\['
+      scope: punctuation.section.sequence.begin.toml
+      push: array
+    - match: '\{'
+      scope: punctuation.section.mapping.begin.toml
+      push: inline-table
+
+  array:
+    - match: '\]'
+      scope: punctuation.section.sequence.end.toml
+      pop: true
+    - include: comments
+    - include: values
+    - match: ','
+      scope: punctuation.separator.sequence.toml
+
+  inline-table:
+    - match: '\}'
+      scope: punctuation.section.mapping.end.toml
+      pop: true
+    - include: keys
+    - match: '='
+      scope: keyword.operator.assignment.toml
+      push: inline-value
+
+  inline-value:
+    - match: '(?=[,}])'
+      pop: true
+    - include: comments
+    - include: values
+
+  strings:
+    - match: '"""'
+      scope: punctuation.definition.string.begin.toml
+      push: multiline-basic-string
+    - match: "'''"
+      scope: punctuation.definition.string.begin.toml
+      push: multiline-literal-string
+    - match: '"'
+      scope: punctuation.definition.string.begin.toml
+      push: basic-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.toml
+      push: literal-string
+
+  escapes:
+    - match: '\\(?:[btnfr"\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})'
+      scope: constant.character.escape.toml
+
+  basic-string:
+    - meta_scope: string.quoted.double.toml
+    - include: escapes
+    - match: '"'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  literal-string:
+    - meta_scope: string.quoted.single.toml
+    - match: "'"
+      scope: punctuation.definition.string.end.toml
+      pop: true
+    - match: '\n'
+      pop: true
+
+  multiline-basic-string:
+    - meta_scope: string.quoted.double.block.toml
+    - include: escapes
+    - match: '\\[ \t]*\n'
+      scope: constant.character.escape.toml
+    - match: '"{3,5}'
+      scope: punctuation.definition.string.end.toml
+      pop: true
+
+  multiline-literal-string:
+    - meta_scope: string.quoted.single.block.toml
+    - match: "'{3,5}"
+      scope: punctuation.definition.string.end.toml
+      pop: true

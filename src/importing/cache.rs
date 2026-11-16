@@ -111,3 +111,34 @@ fn sanitized_file_stem(path: &Path) -> String {
         .take(40)
         .collect::<String>()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_import_schema_version_changes_the_previous_parquet_cache_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("same-source.parquet");
+        fs::write(&source, b"unchanged source").expect("source file");
+        let metadata = fs::metadata(&source).expect("source metadata");
+
+        let mut previous = DefaultHasher::new();
+        source.to_string_lossy().hash(&mut previous);
+        metadata.len().hash(&mut previous);
+        metadata
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .hash(&mut previous);
+        "tabular-v1".hash(&mut previous);
+        "parquet".hash(&mut previous);
+
+        assert_ne!(IMPORT_SCHEMA_VERSION, "tabular-v1");
+        assert_ne!(
+            import_cache_key(&source, &metadata, "parquet"),
+            format!("{:016x}", previous.finish())
+        );
+    }
+}

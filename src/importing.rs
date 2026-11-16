@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use hdf5_metno::File;
+use parquet::file::metadata::KeyValue;
 
 use crate::error::AppError;
 
@@ -8,9 +9,12 @@ mod cache;
 mod readers;
 mod writer;
 
+#[cfg(test)]
+mod metadata_tests;
+
 use cache::{detect_non_hdf5_format, import_tabular_file};
 
-const IMPORT_SCHEMA_VERSION: &str = "tabular-v1";
+const IMPORT_SCHEMA_VERSION: &str = "tabular-v2";
 const SOURCE_FORMAT_ATTR: &str = "H5V_SOURCE_FORMAT";
 const SOURCE_PATH_ATTR: &str = "H5V_SOURCE_PATH";
 const IMPORT_SCHEMA_ATTR: &str = "H5V_IMPORT_SCHEMA";
@@ -18,6 +22,9 @@ const ROW_COUNT_ATTR: &str = "H5V_ROW_COUNT";
 const COLUMN_COUNT_ATTR: &str = "H5V_COLUMN_COUNT";
 const COLUMN_ORDER_ATTR: &str = "H5V_COLUMN_ORDER";
 const ORIGINAL_NAME_ATTR: &str = "H5V_ORIGINAL_NAME";
+const ORIGINAL_NAME_ENCODING_ATTR: &str = "H5V_ORIGINAL_NAME_ENCODING";
+const METADATA_VALUE_PRESENT_ATTR: &str = "H5V_METADATA_VALUE_PRESENT";
+const METADATA_ENCODING_ATTR: &str = "H5V_METADATA_ENCODING";
 const INFERRED_TYPE_ATTR: &str = "H5V_INFERRED_TYPE";
 const DELIMITER_ATTR: &str = "H5V_DELIMITER";
 const TABLE_ORDER_ATTR: &str = "H5V_TABLE_ORDER";
@@ -77,6 +84,7 @@ struct ImportedTable {
 
 struct TabularImport {
     tables: Vec<ImportedTable>,
+    metadata: Vec<KeyValue>,
     delimiter: Option<u8>,
     format_label: &'static str,
     force_table_groups: bool,
@@ -160,7 +168,7 @@ mod tests {
 
     use hdf5_metno::types::VarLenUnicode;
     use parquet::{
-        data_type::ByteArray, file::properties::WriterProperties,
+        data_type::ByteArray, file::metadata::KeyValue, file::properties::WriterProperties,
         file::writer::SerializedFileWriter, schema::parser::parse_message_type,
     };
     use rust_xlsxwriter::Workbook;
@@ -189,6 +197,7 @@ mod tests {
         assert_eq!(resolved[0].link_name, "sample.csv");
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");
+        assert!(!imported.link_exists("metadata"));
         let columns = imported.group("columns").expect("columns group");
         let order = columns
             .attr(COLUMN_ORDER_ATTR)
@@ -204,7 +213,7 @@ mod tests {
             .expect("schema attr")
             .read_scalar::<VarLenUnicode>()
             .expect("read schema");
-        assert_eq!(schema.to_string(), "tabular-v1");
+        assert_eq!(schema.to_string(), "tabular-v2");
 
         let time = columns.dataset("time").expect("time dataset");
         assert_eq!(
@@ -257,6 +266,7 @@ mod tests {
         assert!(!resolved[0].imported);
         assert_eq!(resolved[0].hdf5_path, h5_path.to_string_lossy());
         assert_eq!(resolved[0].link_name, "native.h5");
+        assert!(!file.link_exists("metadata"));
     }
 
     #[test]
@@ -279,6 +289,7 @@ mod tests {
         assert!(resolved[0].imported);
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");
+        assert!(!imported.link_exists("metadata"));
         let order = imported
             .attr(TABLE_ORDER_ATTR)
             .expect("table order attr")
@@ -323,6 +334,7 @@ mod tests {
         assert!(resolved[0].imported);
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");
+        assert!(!imported.link_exists("metadata"));
         let columns = imported.group("columns").expect("columns");
         assert_eq!(
             columns
@@ -358,6 +370,13 @@ mod tests {
     }
 
     fn write_test_parquet(path: &std::path::Path) {
+        write_test_parquet_with_metadata(path, Vec::new());
+    }
+
+    pub(super) fn write_test_parquet_with_metadata(
+        path: &std::path::Path,
+        metadata: Vec<KeyValue>,
+    ) {
         use parquet::column::writer::ColumnWriter;
 
         let schema = parse_message_type(
@@ -367,7 +386,13 @@ mod tests {
             }",
         )
         .expect("parse schema");
-        let props = WriterProperties::builder().build();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(if metadata.is_empty() {
+                None
+            } else {
+                Some(metadata)
+            })
+            .build();
         let file = std::fs::File::create(path).expect("create parquet file");
         let mut writer =
             SerializedFileWriter::new(file, schema.into(), props.into()).expect("parquet writer");

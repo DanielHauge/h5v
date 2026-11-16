@@ -6,6 +6,7 @@
 - [Navigation and layout](./navigation.md)
 - [Controls reference](./controls.md)
 - [HDF5 feature support](./hdf5-support.md)
+- [Parquet import](./parquet-import.md)
 - [Preview types](./previews.md)
 - [Matrix views](./matrix.md)
 - [Heatmap](./heatmap.md)

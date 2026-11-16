@@ -18,6 +18,7 @@ mod health;
 mod importing;
 mod linking;
 mod logging;
+mod metadata_preview;
 mod search;
 #[cfg(test)]
 mod test_support;

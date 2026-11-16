@@ -40,12 +40,15 @@ eula = false
 
 [dependencies]
 arboard = "3.6"
+arrow-ipc = { version = "58.3", default-features = false }
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 bktree = "1.0"
 csv = "1.4"
 macros = { package = "h5v-macros", version = "0.1.0", path = "./macros" }
 clap = { version = "4.6.1", features = ["derive"] }
 dirs = "6.0.0"
 fuzzy-matcher = "0.3.7"
+flatbuffers = { version = "25.12.19", default-features = false }
 hdf5-metno = { version = "0.14", features = [
     "blosc-all",
     "lzf",

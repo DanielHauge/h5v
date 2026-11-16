@@ -1591,12 +1591,15 @@ name = "h5v"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "arrow-ipc",
+ "base64",
  "bktree",
  "calamine",
  "cc",
  "clap",
  "csv",
  "dirs",
+ "flatbuffers",
  "fuzzy-matcher",
  "h5v-macros",
  "hdf5-metno",

@@ -72,6 +72,7 @@ pub(super) fn read_delimited_file(
             headers,
             columns,
         }],
+        metadata: Vec::new(),
         delimiter: Some(delimiter),
         format_label,
         force_table_groups: false,
@@ -137,6 +138,7 @@ pub(super) fn read_xlsx_file(source_path: &Path) -> Result<TabularImport, AppErr
 
     Ok(TabularImport {
         tables,
+        metadata: Vec::new(),
         delimiter: None,
         format_label: "xlsx",
         force_table_groups: true,
@@ -152,6 +154,12 @@ pub(super) fn read_parquet_file(source_path: &Path) -> Result<TabularImport, App
         ))
     })?;
 
+    let metadata = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default();
     let mut headers = reader
         .metadata()
         .file_metadata()
@@ -188,6 +196,7 @@ pub(super) fn read_parquet_file(source_path: &Path) -> Result<TabularImport, App
             headers,
             columns,
         }],
+        metadata,
         delimiter: None,
         format_label: "parquet",
         force_table_groups: false,

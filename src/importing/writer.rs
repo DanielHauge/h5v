@@ -1,13 +1,19 @@
-use std::{collections::HashSet, path::Path, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    str::FromStr,
+};
 
 use hdf5_metno::{types::VarLenUnicode, Dataset, File, Group};
+use parquet::file::metadata::KeyValue;
 
 use crate::error::AppError;
 
 use super::{
     ColumnKind, ImportedTable, TabularImport, COLUMN_COUNT_ATTR, COLUMN_ORDER_ATTR, DELIMITER_ATTR,
-    IMPORT_SCHEMA_ATTR, IMPORT_SCHEMA_VERSION, INFERRED_TYPE_ATTR, ORIGINAL_NAME_ATTR,
-    ROW_COUNT_ATTR, SOURCE_FORMAT_ATTR, SOURCE_PATH_ATTR, TABLE_COUNT_ATTR, TABLE_ORDER_ATTR,
+    IMPORT_SCHEMA_ATTR, IMPORT_SCHEMA_VERSION, INFERRED_TYPE_ATTR, METADATA_ENCODING_ATTR,
+    METADATA_VALUE_PRESENT_ATTR, ORIGINAL_NAME_ATTR, ORIGINAL_NAME_ENCODING_ATTR, ROW_COUNT_ATTR,
+    SOURCE_FORMAT_ATTR, SOURCE_PATH_ATTR, TABLE_COUNT_ATTR, TABLE_ORDER_ATTR,
 };
 
 pub(super) fn write_tabular_hdf5(
@@ -47,6 +53,118 @@ pub(super) fn write_tabular_hdf5(
         }
     }
 
+    if !imported.metadata.is_empty() {
+        let metadata = file.create_group("metadata")?;
+        write_metadata(&metadata, &imported.metadata)?;
+    }
+
+    Ok(())
+}
+
+fn write_metadata(root: &Group, entries: &[KeyValue]) -> Result<(), AppError> {
+    // Track logical prefixes separately from stored names so a disambiguated group
+    // is reused only for the same source prefix, not an unrelated literal key.
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for entry in entries {
+        let mut parent = root.clone();
+        let mut prefix = String::new();
+        let mut components = entry.key.split('/').peekable();
+        while let Some(component) = components.next() {
+            let base = escape_metadata_component(component);
+            if components.peek().is_none() {
+                let name = available_metadata_name(&parent, &base);
+                write_metadata_entry(&parent, &name, entry)?;
+            } else {
+                prefix.push('/');
+                prefix.push_str(component);
+                parent = if let Some(group) = groups.get(&prefix) {
+                    group.clone()
+                } else {
+                    let name = available_metadata_name(&parent, &base);
+                    let group = parent.create_group(&name)?;
+                    groups.insert(prefix.clone(), group.clone());
+                    group
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+fn escape_metadata_component(component: &str) -> String {
+    match component {
+        "" => "%EMPTY".to_string(),
+        "." => "%2E".to_string(),
+        ".." => "%2E%2E".to_string(),
+        // Escape the marker first to distinguish literal escape-looking names.
+        _ => component.replace('%', "%25").replace('\0', "%00"),
+    }
+}
+
+fn available_metadata_name(parent: &Group, base: &str) -> String {
+    if !parent.link_exists(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2_usize;
+    loop {
+        let candidate = match base.rsplit_once('.') {
+            Some((stem, extension)) if !extension.is_empty() => {
+                format!("{stem}_{suffix}.{extension}")
+            }
+            _ => format!("{base}_{suffix}"),
+        };
+        if !parent.link_exists(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn write_metadata_entry(parent: &Group, name: &str, entry: &KeyValue) -> Result<(), AppError> {
+    let value = entry.value.as_deref().unwrap_or_default();
+    let dataset = if value.contains('\0') {
+        let dataset = parent
+            .new_dataset_builder()
+            .with_data(value.as_bytes())
+            .create(name)?;
+        write_string_attr_dataset(&dataset, METADATA_ENCODING_ATTR, "utf-8-bytes")?;
+        dataset
+    } else {
+        let value = VarLenUnicode::from_str(value).map_err(|error| {
+            AppError::FileError(format!("Failed encoding metadata value '{name}': {error}"))
+        })?;
+        let dataset = parent
+            .new_dataset::<VarLenUnicode>()
+            .shape(())
+            .create(name)?;
+        dataset.write_scalar(&value)?;
+        // Hints select optional views; metadata is never parsed during import.
+        let highlight = match entry.key.as_str() {
+            "pandas" => Some("json"),
+            "ARROW:schema" => Some("arrow-schema"),
+            key if key.ends_with(".toml") => Some("toml"),
+            key if key.ends_with(".json") => Some("json"),
+            _ => None,
+        };
+        if let Some(highlight) = highlight {
+            write_string_attr_dataset(&dataset, "HIGHLIGHT", highlight)?;
+        }
+        dataset
+    };
+    dataset
+        .new_attr_builder()
+        .empty::<u8>()
+        .create(METADATA_VALUE_PRESENT_ATTR)?
+        .write_scalar(&u8::from(entry.value.is_some()))?;
+    if entry.key.contains('\0') {
+        dataset
+            .new_attr_builder()
+            .with_data(entry.key.as_bytes())
+            .create(ORIGINAL_NAME_ATTR)?;
+        write_string_attr_dataset(&dataset, ORIGINAL_NAME_ENCODING_ATTR, "utf-8-bytes")?;
+    } else {
+        write_string_attr_dataset(&dataset, ORIGINAL_NAME_ATTR, &entry.key)?;
+    }
     Ok(())
 }
 
