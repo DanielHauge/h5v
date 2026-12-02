@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use hdf5_metno::types::{TypeDescriptor, VarLenUnicode};
 use ratatui::{
-    layout::{Alignment, Layout, Rect},
+    layout::{Alignment, Rect},
     style::Style,
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
@@ -28,51 +28,24 @@ use super::{
         render_compound_root_matrix, render_matrix, render_not_yet_implemented,
         render_opaque_matrix, render_projected_matrix, render_varlen_u8_matrix,
     },
+    panes::{split_panes, PaneSeparator, PaneSizes, PaneSplit},
     preview::render_preview,
     state::{AppState, ContentShowMode},
     std_comp_render::render_empty_dataset,
 };
 
-fn split_main_display(
-    area: Rect,
-    focus: &ui::state::Focus,
-    prepared_attributes: Option<&super::attributes::PreparedMetadataLayout>,
-) -> (Rect, Rect) {
+fn split_main_display(area: Rect, sizes: &PaneSizes) -> ([Rect; 2], Option<PaneSeparator>) {
     let layout = configure::current_auto_layout_settings();
-    let focused_attributes_constraint = attribute_constraint(
-        &layout.attributes.focused,
-        prepared_attributes.map(|layout| layout.preferred_panel_height()),
-    );
-    let (attributes_constraint, content_constraint) = match super::app::main_content_focus(focus) {
-        ui::state::LastFocused::Attributes => (
-            focused_attributes_constraint,
-            layout.content.unfocused.as_constraint(),
-        ),
-        ui::state::LastFocused::Content => (
+    // Keep the resting metadata size and active-content size for every focus.
+    split_panes(
+        area,
+        PaneSplit::AttributesHeight,
+        [
             layout.attributes.unfocused.as_constraint(),
             layout.content.focused.as_constraint(),
-        ),
-    };
-    let chunks = Layout::default()
-        .direction(ratatui::layout::Direction::Vertical)
-        .constraints([attributes_constraint, content_constraint])
-        .split(area);
-    (chunks[0], chunks[1])
-}
-
-fn attribute_constraint(
-    size: &configure::LayoutSize,
-    preferred_height: Option<u16>,
-) -> ratatui::layout::Constraint {
-    match (size, preferred_height) {
-        (configure::LayoutSize::Max(cap), Some(preferred)) => {
-            ratatui::layout::Constraint::Length(preferred.min(*cap).max(3))
-        }
-        (configure::LayoutSize::Min(floor), Some(preferred)) => {
-            ratatui::layout::Constraint::Length(preferred.max(*floor))
-        }
-        _ => size.as_constraint(),
-    }
+        ],
+        sizes,
+    )
 }
 
 fn content_mode_title(handle: &crate::configure::registry::ContentModeHandle) -> String {
@@ -121,8 +94,8 @@ pub fn render_main_display(
     };
 
     let content_area = if show_metadata {
-        let (attr_area, content_area) =
-            split_main_display(*area, &state.focus, prepared_attributes.as_ref());
+        let ([attr_area, content_area], separator) = split_main_display(*area, &state.pane_sizes);
+        state.ui_layout.attributes_separator = separator;
         render_info_attributes(
             f,
             &attr_area,

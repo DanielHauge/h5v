@@ -17,6 +17,11 @@ Wide terminals use a side-by-side layout. Narrow terminals stack the panes. Sear
 
 The sidebar can be toggled with `s` or `Ctrl+W o`.
 
+Pane sizes stay fixed when focus or the selected dataset changes. Left-click and
+drag the tree's inner border (`↔`, or `drag ↕` in narrow terminals) or the
+attributes pane's bottom border (`drag ↕`) to resize. Sizes are kept for the
+current session; hiding a pane does not discard them.
+
 ## Tree navigation
 
 - `j` / `k` or arrow keys move the selection

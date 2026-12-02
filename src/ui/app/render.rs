@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::Style,
@@ -17,7 +15,8 @@ use crate::{
         help::render_help,
         logs::render_logs,
         main_display::render_main_display,
-        state::{self, AppState, AppToast, Focus, LastFocused, Mode},
+        panes::{render_separator, split_panes, PaneSeparator, PaneSizes, PaneSplit},
+        state::{self, AppState, AppToast, Mode},
         tree_view::render_tree,
     },
     GIT_VERSION,
@@ -39,14 +38,6 @@ pub(crate) fn primary_text_style() -> Style {
     style
 }
 
-pub(crate) fn main_content_focus(focus: &Focus) -> LastFocused {
-    match focus {
-        Focus::Tree(last_focused) => last_focused.clone(),
-        Focus::Attributes => LastFocused::Attributes,
-        Focus::Content => LastFocused::Content,
-    }
-}
-
 pub(super) fn draw_app_frame(
     frame: &mut Frame<'_>,
     state: &mut AppState<'_>,
@@ -55,6 +46,9 @@ pub(super) fn draw_app_frame(
     let command_over_multichart = matches!(state.mode, Mode::Command)
         && matches!(state.command_return_mode, Mode::MultiChart);
     state.ui_layout = state::UiLayoutState::default();
+    if !matches!(state.mode, Mode::Normal) {
+        state.pane_sizes.drag = None;
+    }
     let content_area = render_header(frame, frame.area(), state, new_version);
     let command_area = match state.mode {
         Mode::Command => command_modal_area(content_area),
@@ -86,7 +80,8 @@ pub(super) fn draw_app_frame(
 
     let main_display_area = match show_tree_view {
         true => {
-            let areas = make_panels_rect(content_area, &state.mode);
+            let (areas, separator) = make_panels_rect(content_area, &state.mode, &state.pane_sizes);
+            state.ui_layout.tree_separator = separator;
             let (tree_area, main_display_area) = (areas[0], areas[1]);
             render_tree(frame, tree_area, state);
             main_display_area
@@ -118,6 +113,27 @@ pub(super) fn draw_app_frame(
         Mode::Help => {}
         Mode::Logs => {}
         Mode::MultiChart => {}
+    }
+
+    if matches!(state.mode, Mode::Normal) {
+        let separators = [
+            state.ui_layout.tree_separator,
+            state.ui_layout.attributes_separator,
+        ];
+        if !separators
+            .iter()
+            .flatten()
+            .any(|separator| Some(separator.kind) == state.pane_sizes.drag)
+        {
+            state.pane_sizes.drag = None;
+        }
+        for separator in separators.into_iter().flatten() {
+            render_separator(
+                frame,
+                separator,
+                state.pane_sizes.drag == Some(separator.kind),
+            );
+        }
     }
 
     match state.mode {
@@ -157,27 +173,34 @@ pub(super) fn render_error(frame: &mut Frame<'_>, error: &str) {
     frame.render_widget(error_paragraph, frame.area());
 }
 
-fn make_panels_rect(area: Rect, mode: &Mode) -> Rc<[Rect]> {
+fn make_panels_rect(
+    area: Rect,
+    mode: &Mode,
+    sizes: &PaneSizes,
+) -> ([Rect; 2], Option<PaneSeparator>) {
     if let Mode::Search = mode {
-        Layout::default()
-            .direction(ratatui::layout::Direction::Horizontal)
-            .constraints([Constraint::Percentage(100), Constraint::Percentage(0)])
-            .split(area)
+        (
+            [area, Rect::new(area.right(), area.y, 0, area.height)],
+            None,
+        )
     } else {
         let layout = configure::current_auto_layout_settings();
         let tree_constraint = layout.tree.unfocused.as_constraint();
         if area.width < 100 {
-            let chunks = Layout::default()
-                .direction(ratatui::layout::Direction::Vertical)
-                .constraints([Constraint::Percentage(40), Constraint::Fill(1)])
-                .split(area);
-            return chunks;
+            return split_panes(
+                area,
+                PaneSplit::TreeHeight,
+                [Constraint::Percentage(30), Constraint::Fill(1)],
+                sizes,
+            );
         }
 
-        Layout::default()
-            .direction(ratatui::layout::Direction::Horizontal)
-            .constraints([tree_constraint, Constraint::Fill(1)])
-            .split(area)
+        split_panes(
+            area,
+            PaneSplit::TreeWidth,
+            [tree_constraint, Constraint::Fill(1)],
+            sizes,
+        )
     }
 }
 
@@ -186,24 +209,30 @@ fn use_stacked_tree_layout(area: Rect, mode: &Mode, show_tree_view: bool) -> boo
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use crate::{
         configure::{
             reset_config, set_auto_layout_settings, AutoLayoutSettings, LayoutSize,
             PanelLayoutSizes, ThemeName,
         },
-        ui::state::Mode,
+        ui::{
+            panes::PaneSizes,
+            state::{Focus, LastFocused, Mode},
+            test_support::renderer_state,
+        },
     };
 
-    use super::make_panels_rect;
-    use ratatui::layout::Rect;
+    use super::{draw_app_frame, make_panels_rect};
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 
     #[test]
     fn tree_width_uses_the_default_unfocused_size_regardless_of_focus_setting() {
         let _guard = crate::test_support::serial_test_guard();
         reset_config(ThemeName::Dark);
-        let default_panels = make_panels_rect(Rect::new(0, 0, 120, 40), &Mode::Normal);
-        assert_eq!(default_panels[0].width, 19);
+        let sizes = PaneSizes::default();
+        let (default_panels, _) = make_panels_rect(Rect::new(0, 0, 120, 40), &Mode::Normal, &sizes);
+        assert_eq!(default_panels[0].width, 31);
 
         set_auto_layout_settings(&AutoLayoutSettings {
             tree: PanelLayoutSizes::new(LayoutSize::max(60), LayoutSize::percent(16)),
@@ -211,8 +240,8 @@ mod tests {
             content: PanelLayoutSizes::new(LayoutSize::fill(), LayoutSize::fill()),
         });
 
-        let panels = make_panels_rect(Rect::new(0, 0, 120, 40), &Mode::Normal);
-        assert_eq!(panels[0].width, default_panels[0].width);
+        let (panels, _) = make_panels_rect(Rect::new(0, 0, 120, 40), &Mode::Normal, &sizes);
+        assert_eq!(panels[0].width, 19);
 
         reset_config(ThemeName::Dark);
     }
@@ -221,10 +250,211 @@ mod tests {
     fn narrow_layout_uses_a_height_not_the_tree_width_constraint() {
         let _guard = crate::test_support::serial_test_guard();
         reset_config(ThemeName::Dark);
-        let panels = make_panels_rect(Rect::new(0, 0, 80, 50), &Mode::Normal);
+        let (panels, _) = make_panels_rect(
+            Rect::new(0, 0, 80, 50),
+            &Mode::Normal,
+            &PaneSizes::default(),
+        );
 
-        assert_eq!(panels[0].height, 20);
-        assert_eq!(panels[1].height, 30);
+        assert_eq!(panels[0].height, 15);
+        assert_eq!(panels[1].height, 35);
+    }
+
+    #[test]
+    fn pane_rectangles_are_stable_across_focus_metadata_and_manual_sizes() {
+        let _guard = crate::test_support::serial_test_guard();
+        reset_config(ThemeName::Dark);
+        set_auto_layout_settings(&AutoLayoutSettings {
+            tree: PanelLayoutSizes::new(LayoutSize::max(60), LayoutSize::percent(26)),
+            attributes: PanelLayoutSizes::new(LayoutSize::max(12), LayoutSize::cells(8)),
+            content: PanelLayoutSizes::new(LayoutSize::fill(), LayoutSize::cells(4)),
+        });
+        let mut state = renderer_state();
+        state.show_tree_view = true;
+        state.root.borrow_mut().computed_attributes = Some(crate::h5f::ComputedAttributes {
+            longest_name_length: 0,
+            attributes: vec![],
+            rendered_rows: vec![],
+        });
+        state.compute_tree_view();
+        for (width, height) in [(120, 40), (80, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for manual in [false, true] {
+                state.pane_sizes = if manual {
+                    PaneSizes {
+                        tree_width: Some(40),
+                        tree_height: Some(10),
+                        attributes_height: Some(6),
+                        ..Default::default()
+                    }
+                } else {
+                    PaneSizes::default()
+                };
+                let mut expected = None;
+                for focus in [
+                    Focus::Content,
+                    Focus::Attributes,
+                    Focus::Tree(LastFocused::Content),
+                    Focus::Tree(LastFocused::Attributes),
+                ] {
+                    state.focus = focus;
+                    terminal
+                        .draw(|f| draw_app_frame(f, &mut state, None))
+                        .unwrap();
+                    let rectangles = (
+                        state.ui_layout.tree.unwrap().outer,
+                        state.ui_layout.attributes.as_ref().unwrap().outer,
+                        state.ui_layout.content.unwrap(),
+                    );
+                    assert_eq!(rectangles.1.height, if manual { 6 } else { 8 });
+                    if let Some(expected) = expected {
+                        assert_eq!(rectangles, expected);
+                    } else {
+                        expected = Some(rectangles);
+                    }
+                }
+                state
+                    .root
+                    .borrow_mut()
+                    .computed_attributes
+                    .as_mut()
+                    .unwrap()
+                    .rendered_rows = (0..30)
+                    .map(|i| crate::h5f::RenderedAttributeRow::section(&format!("Section {i}")))
+                    .collect();
+                terminal
+                    .draw(|f| draw_app_frame(f, &mut state, None))
+                    .unwrap();
+                assert_eq!(state.ui_layout.content.unwrap(), expected.unwrap().2);
+                // Metadata becoming unavailable cannot resize the panes either.
+                state.root.borrow_mut().computed_attributes = None;
+                terminal
+                    .draw(|f| draw_app_frame(f, &mut state, None))
+                    .unwrap();
+                assert_eq!(state.ui_layout.content.unwrap(), expected.unwrap().2);
+                state.root.borrow_mut().computed_attributes =
+                    Some(crate::h5f::ComputedAttributes {
+                        longest_name_length: 0,
+                        attributes: vec![],
+                        rendered_rows: vec![],
+                    });
+            }
+        }
+        reset_config(ThemeName::Dark);
+    }
+
+    #[test]
+    fn mouse_drags_resize_the_rendered_borders_in_wide_and_stacked_layouts() {
+        use crate::ui::input::handle_input_event;
+        use ratatui::crossterm::event::{
+            Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let _guard = crate::test_support::serial_test_guard();
+        reset_config(ThemeName::Dark);
+        for width in [120, 80] {
+            let mut state = renderer_state();
+            state.show_tree_view = true;
+            state.compute_tree_view();
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal
+                .draw(|f| draw_app_frame(f, &mut state, None))
+                .unwrap();
+            for tree in [true, false] {
+                let separator = if tree {
+                    state.ui_layout.tree_separator.unwrap()
+                } else {
+                    state.ui_layout.attributes_separator.unwrap()
+                };
+                let mut position = (separator.area.x, separator.area.y);
+                for kind in [
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Drag(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                ] {
+                    if matches!(kind, MouseEventKind::Drag(_)) {
+                        if tree && width >= 100 {
+                            position.0 += 4;
+                        } else {
+                            position.1 += 4;
+                        }
+                    }
+                    handle_input_event(
+                        &mut state,
+                        Event::Mouse(MouseEvent {
+                            kind,
+                            column: position.0,
+                            row: position.1,
+                            modifiers: KeyModifiers::NONE,
+                        }),
+                    )
+                    .unwrap();
+                    terminal
+                        .draw(|f| draw_app_frame(f, &mut state, None))
+                        .unwrap();
+                }
+                let resized = if tree {
+                    state.ui_layout.tree_separator.unwrap()
+                } else {
+                    state.ui_layout.attributes_separator.unwrap()
+                };
+                assert_eq!(resized.size, separator.size + 4);
+                assert!(state.pane_sizes.drag.is_none());
+                assert!(matches!(state.focus, Focus::Content));
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_search_and_tiny_panes_have_no_phantom_separators() {
+        let _guard = crate::test_support::serial_test_guard();
+        reset_config(ThemeName::Dark);
+        let mut state = renderer_state();
+        state.compute_tree_view();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        assert!(state.ui_layout.tree_separator.is_none());
+        assert!(state.ui_layout.attributes_separator.is_none());
+        state.show_tree_view = true;
+        state.pane_sizes.tree_width = Some(42);
+        state.pane_sizes.attributes_height = Some(6);
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        let content = state.ui_layout.content.unwrap();
+        state.show_tree_view = false;
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        assert!(state.ui_layout.tree_separator.is_none());
+        assert!(state.ui_layout.attributes_separator.is_none());
+        state.show_tree_view = true;
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        assert_eq!(state.ui_layout.content.unwrap(), content);
+        state.content_mode = crate::ui::state::ContentShowMode::Heatmap.handle();
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        assert!(state.ui_layout.tree_separator.is_some());
+        assert!(state.ui_layout.attributes_separator.is_none());
+        state.mode = Mode::Search;
+        terminal
+            .draw(|f| draw_app_frame(f, &mut state, None))
+            .unwrap();
+        assert!(state.ui_layout.tree_separator.is_none());
+        assert!(state.ui_layout.attributes_separator.is_none());
+        state.mode = Mode::Normal;
+        state.content_mode = crate::ui::state::ContentShowMode::Preview.handle();
+        for (width, height) in [(1, 1), (3, 2), (8, 5), (80, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| draw_app_frame(f, &mut state, None))
+                .unwrap();
+            assert!(state.ui_layout.tree_separator.is_none());
+        }
     }
 }
 

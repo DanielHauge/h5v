@@ -328,6 +328,7 @@ pub(super) fn prepare_app<'a>(
         content_preview_state,
         matrix_viewport_state,
         ui_layout: state::UiLayoutState::default(),
+        pane_sizes: Default::default(),
     };
     let startup_health_warning = summarize_runtime_healthcheck(&run_runtime_healthcheck(
         runtime_config,

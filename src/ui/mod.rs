@@ -16,6 +16,7 @@ pub mod main_display;
 pub mod matrix;
 pub mod mchart;
 pub mod page_scroll;
+pub(crate) mod panes;
 pub mod perf;
 pub mod preview;
 pub mod render;

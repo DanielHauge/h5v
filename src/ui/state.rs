@@ -149,6 +149,7 @@ pub struct AppState<'a> {
     pub attribute_create_dialog: Option<AttributeCreateDialogState>,
     pub attribute_delete_dialog: Option<AttributeDeleteDialogState>,
     pub fixed_string_overflow_dialog: Option<FixedStringOverflowDialogState>,
+    pub(crate) pane_sizes: super::panes::PaneSizes,
     pub ui_layout: UiLayoutState,
 }
 

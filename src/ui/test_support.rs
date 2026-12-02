@@ -190,6 +190,7 @@ pub(super) fn renderer_state() -> AppState<'static> {
         attribute_delete_dialog: None,
         fixed_string_overflow_dialog: None,
         ui_layout: UiLayoutState::default(),
+        pane_sizes: Default::default(),
     }
 }
 

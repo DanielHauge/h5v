@@ -27,7 +27,7 @@ h5v.compatibility = false
 h5v.content_mode_order = { "preview", "matrix" }
 
 h5v.heatmap.default_colormap = "inferno"
-h5v.layout.tree.focused = "28%"
+h5v.layout.tree.unfocused = "28%"
 
 h5v.colors.accent.selection_bg = "#005f87"
 h5v.symbols.title.help = " Help "
@@ -57,6 +57,11 @@ h5v.keys.bind({
 | `h5v.mchart.functions.register(...)` | custom multichart functions |
 | `h5v.plugins.use(...)` | plugins |
 | `h5v.logs.*` | log from Lua |
+
+Pane geometry no longer changes with focus. The existing layout fields remain
+accepted: `tree.unfocused` and `attributes.unfocused` set the resting pane sizes,
+and `content.focused` sets the content constraint. Dragging a pane border overrides
+its size for the session. Narrow terminals use a separate stacked tree height.
 
 ## Use constants, not magic strings
 

@@ -104,6 +104,8 @@ pub struct LogsFilterHitbox {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiLayoutState {
+    pub(crate) tree_separator: Option<crate::ui::panes::PaneSeparator>,
+    pub(crate) attributes_separator: Option<crate::ui::panes::PaneSeparator>,
     pub help_toggle: Option<Rect>,
     pub mchart_toggle: Option<Rect>,
     pub help_top_bar: Option<Rect>,

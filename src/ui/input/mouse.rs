@@ -5,6 +5,7 @@ use crate::{
     ui::{
         attributes::navigate_metadata_grid,
         chart_math::point_in_rect,
+        panes::PaneSplit,
         state::{AttributeViewSelection, ContentShowMode, Focus, HelpTab, Mode},
     },
 };
@@ -76,6 +77,10 @@ pub(super) fn handle_normal_mouse_event(
 ) -> Result<EventResult, AppError> {
     state.pending_chord = None;
 
+    if let Some(result) = handle_pane_mouse(state, mouse_event) {
+        return Ok(result);
+    }
+
     match mouse_event.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             handle_left_click(state, mouse_event.column, mouse_event.row, false)
@@ -144,6 +149,50 @@ pub(super) fn handle_normal_mouse_event(
             }
         }
         _ => Ok(EventResult::Continue),
+    }
+}
+
+fn handle_pane_mouse(state: &mut AppState<'_>, event: MouseEvent) -> Option<EventResult> {
+    let separators = [
+        state.ui_layout.tree_separator,
+        state.ui_layout.attributes_separator,
+    ];
+    let visible = |kind| {
+        state.show_tree_view
+            && (kind != PaneSplit::AttributesHeight
+                || state.active_content_mode() != ContentShowMode::Heatmap)
+    };
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let hit = separators.into_iter().flatten().find(|separator| {
+                visible(separator.kind) && point_in_rect(separator.area, event.column, event.row)
+            });
+            state.pane_sizes.drag = hit.map(|separator| separator.kind);
+            hit.map(|_| EventResult::Redraw)
+        }
+        MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+            let kind = state.pane_sizes.drag?;
+            let separator = separators
+                .into_iter()
+                .flatten()
+                .find(|separator| separator.kind == kind && visible(kind));
+            let Some(separator) = separator else {
+                state.pane_sizes.drag = None;
+                return Some(EventResult::Redraw);
+            };
+            let size = separator.dragged_size(event.column, event.row);
+            if size != separator.size
+                || matches!(event.kind, MouseEventKind::Drag(_))
+                || state.pane_sizes.get(kind).is_some()
+            {
+                state.pane_sizes.set(kind, size);
+            }
+            if matches!(event.kind, MouseEventKind::Up(_)) {
+                state.pane_sizes.drag = None;
+            }
+            Some(EventResult::Redraw)
+        }
+        _ => None,
     }
 }
 
@@ -574,8 +623,262 @@ fn histogram_wheel_history_back(scroll_up: bool) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::histogram_wheel_history_back;
+    use super::*;
+    use crate::ui::{
+        panes::{split_panes, PaneSizes},
+        state::{AttributesHitbox, TreeHitbox},
+        test_support::renderer_state,
+    };
+    use ratatui::layout::{Constraint, Rect};
+
+    fn mouse(state: &mut AppState<'_>, kind: MouseEventKind, column: u16, row: u16) {
+        handle_normal_mouse_event(
+            state,
+            MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        )
+        .unwrap();
+    }
+
+    fn layout(state: &mut AppState<'_>, width: u16) -> (Rect, Rect, Rect) {
+        let kind = if width < 100 {
+            PaneSplit::TreeHeight
+        } else {
+            PaneSplit::TreeWidth
+        };
+        let ([tree, main], separator) = split_panes(
+            Rect::new(2, 3, width, 40),
+            kind,
+            [Constraint::Percentage(30), Constraint::Fill(1)],
+            &state.pane_sizes,
+        );
+        state.ui_layout.tree_separator = separator;
+        state.ui_layout.tree = Some(TreeHitbox {
+            outer: tree,
+            inner: Rect::default(),
+            row_offset: 0,
+            visible_rows: 0,
+        });
+        let ([attributes, content], separator) = split_panes(
+            main,
+            PaneSplit::AttributesHeight,
+            [Constraint::Length(8), Constraint::Fill(1)],
+            &state.pane_sizes,
+        );
+        state.ui_layout.attributes_separator = separator;
+        state.ui_layout.attributes = Some(AttributesHitbox {
+            outer: attributes,
+            inner: Rect::default(),
+            cells: vec![],
+        });
+        state.ui_layout.content = Some(content);
+        (tree, attributes, content)
+    }
+
+    #[test]
+    fn tree_separator_drag_changes_only_width_and_releases_outside() {
+        let _guard = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        state.show_tree_view = true;
+        let before = layout(&mut state, 120);
+        let border = state.ui_layout.tree_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        assert!(matches!(state.focus, Focus::Content));
+        assert!(state.pane_sizes.tree_width.is_none());
+        mouse(
+            &mut state,
+            MouseEventKind::Up(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        assert!(state.pane_sizes.tree_width.is_none());
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        mouse(
+            &mut state,
+            MouseEventKind::Drag(MouseButton::Left),
+            border.x + 12,
+            u16::MAX,
+        );
+        let after = layout(&mut state, 120);
+        assert_eq!(after.0.width, before.0.width + 12);
+        assert_eq!(after.1.height, before.1.height);
+        assert_eq!(after.2.width, before.2.width - 12);
+        assert!(state.pane_sizes.attributes_height.is_none());
+        assert!(state.pane_sizes.tree_height.is_none());
+        mouse(
+            &mut state,
+            MouseEventKind::Up(MouseButton::Left),
+            u16::MAX,
+            u16::MAX,
+        );
+        assert!(state.pane_sizes.drag.is_none());
+        assert_eq!(layout(&mut state, 120).0.width, 96);
+        mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 0, 0);
+        assert_eq!(state.pane_sizes.tree_width, Some(96));
+    }
+
+    #[test]
+    fn attributes_separator_drag_changes_only_height_and_clamps_at_both_ends() {
+        let _guard = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        state.show_tree_view = true;
+        let before = layout(&mut state, 120);
+        let border = state.ui_layout.attributes_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        assert!(matches!(state.focus, Focus::Content));
+        mouse(
+            &mut state,
+            MouseEventKind::Drag(MouseButton::Left),
+            0,
+            border.y + 4,
+        );
+        let after = layout(&mut state, 120);
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1.height, before.1.height + 4);
+        assert_eq!(after.2.height, before.2.height - 4);
+        assert!(state.pane_sizes.tree_width.is_none());
+        mouse(
+            &mut state,
+            MouseEventKind::Drag(MouseButton::Left),
+            u16::MAX,
+            u16::MAX,
+        );
+        assert_eq!(layout(&mut state, 120).1.height, 36);
+        mouse(&mut state, MouseEventKind::Up(MouseButton::Left), 0, 0);
+        assert_eq!(layout(&mut state, 120).1.height, 3);
+        assert!(state.pane_sizes.drag.is_none());
+    }
+
+    #[test]
+    fn stacked_tree_drag_uses_height_and_preserves_wide_preference() {
+        let _guard = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        state.show_tree_view = true;
+        state.pane_sizes = PaneSizes {
+            tree_width: Some(45),
+            attributes_height: Some(6),
+            ..Default::default()
+        };
+        let before = layout(&mut state, 80);
+        let border = state.ui_layout.tree_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        mouse(
+            &mut state,
+            MouseEventKind::Drag(MouseButton::Left),
+            u16::MAX,
+            border.y + 5,
+        );
+        let after = layout(&mut state, 80);
+        assert_eq!(after.0.height, before.0.height + 5);
+        assert_eq!(after.1.height, 6);
+        assert_eq!(state.pane_sizes.tree_width, Some(45));
+        assert_eq!(state.pane_sizes.attributes_height, Some(6));
+        mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 0, 0);
+        assert_eq!(layout(&mut state, 80).0.height, 4);
+        mouse(
+            &mut state,
+            MouseEventKind::Up(MouseButton::Left),
+            u16::MAX,
+            u16::MAX,
+        );
+        assert_eq!(layout(&mut state, 80).0.height, 32);
+        assert!(state.pane_sizes.drag.is_none());
+    }
+
+    #[test]
+    fn hidden_panes_and_unanchored_drags_do_not_resize_and_clicks_still_focus() {
+        let _guard = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        let (_, attributes, content) = layout(&mut state, 120);
+        let border = state.ui_layout.tree_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        assert!(state.pane_sizes.drag.is_none());
+        state.show_tree_view = true;
+        state.content_mode = ContentShowMode::Heatmap.handle();
+        let border = state.ui_layout.attributes_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        assert!(state.pane_sizes.drag.is_none());
+        state.content_mode = ContentShowMode::Preview.handle();
+        mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 60, 30);
+        assert!(state.pane_sizes.tree_width.is_none());
+        assert!(state.pane_sizes.attributes_height.is_none());
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            attributes.x + 2,
+            attributes.y + 1,
+        );
+        assert!(matches!(state.focus, Focus::Attributes));
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            content.x + 2,
+            content.y + 1,
+        );
+        assert!(matches!(state.focus, Focus::Content));
+        assert!(state.pane_sizes.drag.is_none());
+    }
+
+    #[test]
+    fn terminal_resize_cancels_drag_and_discards_stale_targets() {
+        let _guard = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        state.show_tree_view = true;
+        layout(&mut state, 120);
+        let border = state.ui_layout.tree_separator.unwrap().area;
+        mouse(
+            &mut state,
+            MouseEventKind::Down(MouseButton::Left),
+            border.x,
+            border.y,
+        );
+        super::super::handle_input_event(
+            &mut state,
+            ratatui::crossterm::event::Event::Resize(80, 20),
+        )
+        .unwrap();
+        assert!(state.pane_sizes.drag.is_none());
+        assert!(state.ui_layout.tree_separator.is_none());
+        assert!(state.ui_layout.attributes_separator.is_none());
+        mouse(&mut state, MouseEventKind::Drag(MouseButton::Left), 20, 10);
+        assert!(state.pane_sizes.tree_width.is_none());
+    }
 
     #[test]
     fn histogram_wheel_directions_are_reversed_from_zoom() {

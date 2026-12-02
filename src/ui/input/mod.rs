@@ -318,7 +318,17 @@ fn handle_global_action(
 }
 
 pub fn handle_input_event(state: &mut AppState<'_>, event: Event) -> Result<EventResult, AppError> {
+    if !matches!(state.mode, Mode::Normal)
+        || matches!(
+            event,
+            Event::Key(_) | Event::Resize(_, _) | Event::FocusLost
+        )
+    {
+        state.pane_sizes.drag = None;
+    }
     if let Event::Resize(_, __) = event {
+        state.ui_layout.tree_separator = None;
+        state.ui_layout.attributes_separator = None;
         return Ok(EventResult::Redraw);
     }
 

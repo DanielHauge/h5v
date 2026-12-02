@@ -276,8 +276,8 @@ pub struct AutoLayoutSettings {
 impl Default for AutoLayoutSettings {
     fn default() -> Self {
         Self {
-            tree: PanelLayoutSizes::new(LayoutSize::max(60), LayoutSize::percent(16)),
-            attributes: PanelLayoutSizes::new(LayoutSize::max(12), LayoutSize::cells(5)),
+            tree: PanelLayoutSizes::new(LayoutSize::percent(26), LayoutSize::percent(26)),
+            attributes: PanelLayoutSizes::new(LayoutSize::cells(8), LayoutSize::cells(8)),
             content: PanelLayoutSizes::new(LayoutSize::fill(), LayoutSize::fill()),
         }
     }

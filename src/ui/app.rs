@@ -30,7 +30,7 @@ use self::{
     update::cached_available_update,
 };
 
-pub(super) use self::render::{main_content_focus, primary_text_style};
+pub(super) use self::render::primary_text_style;
 
 mod boot;
 mod config;
