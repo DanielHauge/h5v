@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use hdf5_metno::h5check;
+use hdf5_metno::{h5check, sync::sync};
 use hdf5_metno::{
     types::{TypeDescriptor, VarLenAscii, VarLenUnicode},
     Attribute, Group, H5Type, ObjectReference2,
@@ -683,8 +683,12 @@ pub fn read_attr_memory_bytes(attr: &Attribute) -> Result<Vec<u8>, AppError> {
     let dtype = attr.dtype()?;
     let total_size = dtype.size() * attr.size();
     let mut bytes = vec![0_u8; total_size];
-    h5check(unsafe { H5Aread(attr.id(), dtype.id(), bytes.as_mut_ptr().cast()) })
-        .map_err(|e| AppError::EditError(format!("Failed to read attribute: {}", e)))?;
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        h5check(unsafe { H5Aread(attr.id(), dtype.id(), bytes.as_mut_ptr().cast()) })
+    })
+    .map_err(|e| AppError::EditError(format!("Failed to read attribute: {}", e)))?;
     Ok(bytes)
 }
 
@@ -764,6 +768,24 @@ mod tests {
             .expect("system time before unix epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("h5v-{name}-{unique}.h5"))
+    }
+
+    #[test]
+    fn reads_attribute_memory_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = File::create(temp.path()).expect("create file");
+        let attr = file
+            .new_attr::<u8>()
+            .shape([3])
+            .create("values")
+            .expect("create attr");
+        attr.write_raw(&[1_u8, 2, 3]).expect("write attr");
+
+        assert_eq!(
+            super::read_attr_memory_bytes(&attr).expect("read raw bytes"),
+            [1, 2, 3]
+        );
     }
 
     #[test]

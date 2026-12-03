@@ -2,6 +2,7 @@ use std::{ffi::CStr, mem::size_of};
 
 use hdf5_metno::{
     h5check,
+    sync::sync,
     types::{CompoundType, FloatSize, IntSize, TypeDescriptor},
     Dataset, Dataspace, Datatype, Selection,
 };
@@ -88,13 +89,17 @@ fn read_projected_bytes(
 
     let file_space = dataset.space()?.copy();
     let raw_selection = selection.into_raw(dataset.shape())?;
-    unsafe {
-        raw_selection.apply_to_dataspace(file_space.id())?;
-    }
+    sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        raw_selection.apply_to_dataspace(file_space.id())
+    })?;
     let mem_space = Dataspace::try_new(selection_mem_shape(&out_shape))?;
 
     let mut buffer = vec![0_u8; buffer_len];
-    let status = unsafe {
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dread(
             dataset.id(),
             dtype.id(),
@@ -103,7 +108,7 @@ fn read_projected_bytes(
             H5_DEFAULT_ID,
             buffer.as_mut_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::DrawingError(
             "Failed reading projected compound selection".to_string(),
@@ -133,7 +138,9 @@ fn read_projected_scalar_bytes(
     let dtype = dataset.dtype()?;
     let item_size = dtype.size();
     let mut buffer = vec![0_u8; item_size];
-    let status = unsafe {
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dread(
             dataset.id(),
             dtype.id(),
@@ -142,7 +149,7 @@ fn read_projected_scalar_bytes(
             H5_DEFAULT_ID,
             buffer.as_mut_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::DrawingError(
             "Failed reading projected compound scalar".to_string(),
@@ -171,9 +178,11 @@ pub fn read_selected_element_bytes(
     let (mem_space, file_space, mem_space_id, file_space_id) = if let Some(selection) = selection {
         let selected_file_space = dataset.space()?.copy();
         let raw_selection = selection.clone().into_raw(dataset.shape())?;
-        unsafe {
-            raw_selection.apply_to_dataspace(selected_file_space.id())?;
-        }
+        sync(|| unsafe {
+            #[cfg(test)]
+            assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+            raw_selection.apply_to_dataspace(selected_file_space.id())
+        })?;
         let mem_shape = selection_to_shape(selection, dataset)?;
         let selected_mem_space = Dataspace::try_new(selection_mem_shape(&mem_shape))?;
         let mem_space_id = selected_mem_space.id();
@@ -189,7 +198,9 @@ pub fn read_selected_element_bytes(
     };
     let _keep_alive = (mem_space.as_ref(), file_space.as_ref());
 
-    let status = unsafe {
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dread(
             dataset.id(),
             dtype.id(),
@@ -198,7 +209,7 @@ pub fn read_selected_element_bytes(
             H5_DEFAULT_ID,
             buffer.as_mut_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::DrawingError(
             "Failed reading selected dataset element".to_string(),
@@ -215,7 +226,14 @@ pub fn read_dataset_raw_bytes(dataset: &Dataset) -> Result<Vec<u8>, AppError> {
     let total_bytes = checked_byte_len(item_size, total_elems, "Dataset")?;
     let mut buffer = vec![0_u8; total_bytes];
 
-    let status = unsafe {
+    #[cfg(test)]
+    tests::prepare_raw_read_probe();
+    // Share the wrapper's recursive mutex with Dataset/Datatype clone and drop.
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        tests::check_raw_read_probe();
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dread(
             dataset.id(),
             dtype.id(),
@@ -224,7 +242,7 @@ pub fn read_dataset_raw_bytes(dataset: &Dataset) -> Result<Vec<u8>, AppError> {
             H5_DEFAULT_ID,
             buffer.as_mut_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::DrawingError(
             "Failed reading raw dataset bytes".to_string(),
@@ -246,13 +264,17 @@ pub fn read_selected_values_bytes(
 
     let file_space = dataset.space()?.copy();
     let raw_selection = selection.into_raw(dataset.shape())?;
-    unsafe {
-        raw_selection.apply_to_dataspace(file_space.id())?;
-    }
+    sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        raw_selection.apply_to_dataspace(file_space.id())
+    })?;
     let mem_space = Dataspace::try_new(selection_mem_shape(&out_shape))?;
 
     let mut buffer = vec![0_u8; buffer_len];
-    let status = unsafe {
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dread(
             dataset.id(),
             dtype.id(),
@@ -261,7 +283,7 @@ pub fn read_selected_values_bytes(
             H5_DEFAULT_ID,
             buffer.as_mut_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::DrawingError(
             "Failed reading selected raw dataset bytes".to_string(),
@@ -288,9 +310,11 @@ pub fn write_selected_element_bytes(
     let (mem_space, file_space, mem_space_id, file_space_id) = if let Some(selection) = selection {
         let selected_file_space = dataset.space()?.copy();
         let raw_selection = selection.clone().into_raw(dataset.shape())?;
-        unsafe {
-            raw_selection.apply_to_dataspace(selected_file_space.id())?;
-        }
+        sync(|| unsafe {
+            #[cfg(test)]
+            assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+            raw_selection.apply_to_dataspace(selected_file_space.id())
+        })?;
         let mem_shape = selection_to_shape(selection, dataset)?;
         let selected_mem_space = Dataspace::try_new(selection_mem_shape(&mem_shape))?;
         let mem_space_id = selected_mem_space.id();
@@ -306,7 +330,9 @@ pub fn write_selected_element_bytes(
     };
     let _keep_alive = (mem_space.as_ref(), file_space.as_ref());
 
-    let status = unsafe {
+    let status = sync(|| unsafe {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
         H5Dwrite(
             dataset.id(),
             dtype.id(),
@@ -315,7 +341,7 @@ pub fn write_selected_element_bytes(
             H5_DEFAULT_ID,
             bytes.as_ptr().cast(),
         )
-    };
+    });
     if status < 0 {
         return Err(AppError::EditError(
             "Failed writing selected dataset element".to_string(),
@@ -695,16 +721,25 @@ fn reclaim_projected_varlen_if_needed(
     }
     let dtype = Datatype::from_descriptor(field_type)?;
     let space = Dataspace::try_new(selection_mem_shape(out_shape))?;
-    h5check(unsafe {
-        H5Treclaim(
-            dtype.id(),
-            space.id(),
-            H5P_DEFAULT,
-            bytes.as_mut_ptr().cast(),
-        )
+    let result = sync(|| {
+        h5check(unsafe {
+            #[cfg(test)]
+            assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+            H5Treclaim(
+                dtype.id(),
+                space.id(),
+                H5P_DEFAULT,
+                bytes.as_mut_ptr().cast(),
+            )
+        })
+    });
+    #[cfg(test)]
+    if result.is_ok() {
+        tests::VARLEN_RECLAIMS.with(|count| count.set(count.get() + 1));
+    }
+    result.map(|_| ()).map_err(|e| {
+        AppError::DrawingError(format!("Failed to reclaim projected varlen data: {e}"))
     })
-    .map(|_| ())
-    .map_err(|e| AppError::DrawingError(format!("Failed to reclaim projected varlen data: {e}")))
 }
 
 pub fn root_compound_projection(
@@ -722,16 +757,265 @@ pub fn root_compound_projection(
 #[allow(clippy::unwrap_used)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use std::{mem::size_of, str::FromStr};
+    use std::{
+        cell::{Cell, RefCell},
+        mem::size_of,
+        str::FromStr,
+        sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        thread,
+        time::Duration,
+    };
 
-    use hdf5_metno::types::{TypeDescriptor, VarLenUnicode};
+    use hdf5_metno::{
+        sync::sync,
+        types::{CompoundField, CompoundType, TypeDescriptor, VarLenUnicode},
+        Selection,
+    };
 
     use crate::{
         data::{PreviewSelection, SliceSelection, DEFAULT_CHART_PREVIEW_MAX_SAMPLES},
         h5f::{CompoundFieldProjection, DatasetMeta, Encoding},
     };
 
-    use super::{plot_projected, read_dataset_raw_bytes, ProjectionDecode};
+    use super::{
+        plot_projected, read_dataset_raw_bytes, read_projected_scalar,
+        read_projected_selection_bytes, read_projected_values_1d, read_selected_element_bytes,
+        read_selected_values_bytes, write_projected_selection_bytes, write_selected_element_bytes,
+        ProjectionDecode,
+    };
+
+    const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct RawReadProbe {
+        prepared: Sender<()>,
+        resume: Receiver<()>,
+        entered: Sender<bool>,
+    }
+
+    thread_local! {
+        static RAW_READ_PROBE: RefCell<Option<RawReadProbe>> = const { RefCell::new(None) };
+        pub(super) static VARLEN_RECLAIMS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn prepare_raw_read_probe() {
+        RAW_READ_PROBE.with_borrow(|probe| {
+            if let Some(probe) = probe {
+                probe
+                    .prepared
+                    .send(())
+                    .expect("notify raw read preparation");
+                probe
+                    .resume
+                    .recv_timeout(THREAD_TIMEOUT)
+                    .expect("resume raw read");
+            }
+        });
+    }
+
+    pub(super) fn check_raw_read_probe() {
+        RAW_READ_PROBE.with_borrow(|probe| {
+            if let Some(probe) = probe {
+                let owns_lock = hdf5_metno_sys::LOCK.is_owned_by_current_thread();
+                probe
+                    .entered
+                    .send(owns_lock)
+                    .expect("notify native read entry");
+                // Fail before entering non-thread-safe native HDF5 on an unfixed build.
+                assert!(owns_lock, "raw H5Dread must own the wrapper's shared mutex");
+            }
+        });
+    }
+
+    fn compound_numeric_dataset() -> (tempfile::NamedTempFile, hdf5_metno::Dataset, Vec<u8>) {
+        let temp = tempfile::NamedTempFile::new().expect("create temporary file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create HDF5 file");
+        let dtype = TypeDescriptor::Compound(CompoundType {
+            fields: vec![
+                CompoundField::new("value", TypeDescriptor::Float(super::FloatSize::U8), 0, 0),
+                CompoundField::new(
+                    "count",
+                    TypeDescriptor::Unsigned(super::IntSize::U8),
+                    size_of::<f64>(),
+                    1,
+                ),
+            ],
+            size: size_of::<f64>() + size_of::<u64>(),
+        });
+        let dataset = file
+            .new_dataset_builder()
+            .empty_as(&dtype)
+            .shape([4])
+            .create("compound")
+            .expect("create compound dataset");
+        let mut expected = Vec::new();
+        // The explicit outer lock also makes this fixture safe on the unfixed build.
+        sync(|| {
+            for index in 0..4 {
+                let mut bytes = (index as f64 + 0.5).to_ne_bytes().to_vec();
+                bytes.extend_from_slice(&(index as u64 + 10).to_ne_bytes());
+                let selection = Selection::from(index..index + 1);
+                write_selected_element_bytes(&dataset, Some(&selection), &bytes)
+                    .expect("write compound element");
+                expected.extend(bytes);
+            }
+        });
+        (temp, dataset, expected)
+    }
+
+    #[test]
+    fn raw_compound_read_waits_for_the_shared_hdf5_mutex() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let (_temp, dataset, expected) = compound_numeric_dataset();
+        let (prepared_tx, prepared_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            RAW_READ_PROBE.set(Some(RawReadProbe {
+                prepared: prepared_tx,
+                resume: resume_rx,
+                entered: entered_tx,
+            }));
+            let bytes = read_dataset_raw_bytes(&dataset).expect("read compound bytes");
+            drop(dataset);
+            done_tx.send(bytes).expect("notify raw reader completion");
+        });
+
+        // Pause after the helper's high-level calls: those already lock and would
+        // otherwise mask an unlocked H5Dread in this regression.
+        let prepared = prepared_rx.recv_timeout(THREAD_TIMEOUT);
+        let while_locked = sync(|| {
+            resume_tx.send(()).expect("release prepared raw reader");
+            entered_rx.recv_timeout(Duration::from_millis(250))
+        });
+        // Release the native mutex before joining, including on regression failure.
+        let result = done_rx.recv_timeout(THREAD_TIMEOUT);
+        let joined = if matches!(result, Err(RecvTimeoutError::Timeout)) {
+            None
+        } else {
+            Some(worker.join())
+        };
+        prepared.expect("raw reader prepared");
+        assert!(
+            matches!(while_locked, Err(RecvTimeoutError::Timeout)),
+            "raw read reached its native call while another thread held the shared mutex: {while_locked:?}"
+        );
+        joined
+            .expect("raw reader finished within timeout")
+            .expect("raw reader completed");
+        assert_eq!(
+            result.expect("raw reader returned compound bytes"),
+            expected
+        );
+        assert!(entered_rx
+            .recv_timeout(THREAD_TIMEOUT)
+            .expect("native read entered under lock"));
+    }
+
+    #[test]
+    fn compound_reads_can_run_alongside_dataset_clone_and_drop() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let (_temp, dataset, expected) = compound_numeric_dataset();
+        let reader_dataset = dataset.clone();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_done = done_tx.clone();
+        let reader = thread::spawn(move || {
+            start_rx
+                .recv_timeout(THREAD_TIMEOUT)
+                .expect("start compound reader");
+            for _ in 0..128 {
+                assert_eq!(
+                    read_dataset_raw_bytes(&reader_dataset).expect("read compound bytes"),
+                    expected
+                );
+                let values = read_projected_values_1d::<f64>(
+                    &reader_dataset,
+                    &numeric_projection_meta(),
+                    Selection::All,
+                )
+                .expect("read projected compound values");
+                assert_eq!(
+                    values.as_slice().expect("contiguous values"),
+                    &[0.5, 1.5, 2.5, 3.5]
+                );
+                thread::yield_now();
+            }
+            drop(reader_dataset);
+            reader_done.send(()).expect("notify reader completion");
+        });
+        let cloner = thread::spawn(move || {
+            start_tx.send(()).expect("start raw reads");
+            for _ in 0..4096 {
+                drop(dataset.clone());
+                thread::yield_now();
+            }
+            drop(dataset);
+            done_tx.send(()).expect("notify clone/drop completion");
+        });
+
+        // Bounded completion waits avoid a hanging barrier if either worker fails.
+        let first = done_rx.recv_timeout(THREAD_TIMEOUT);
+        let second = done_rx.recv_timeout(THREAD_TIMEOUT);
+        first.expect("first concurrent worker finished");
+        second.expect("second concurrent worker finished");
+        reader.join().expect("compound reader completed");
+        cloner.join().expect("dataset clone/drop worker completed");
+    }
+
+    #[test]
+    fn compound_raw_helpers_preserve_selected_and_scalar_values() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let (_temp, dataset, expected) = compound_numeric_dataset();
+        let item_size = size_of::<f64>() + size_of::<u64>();
+        let selection = Selection::from(2..3);
+        assert_eq!(
+            read_selected_element_bytes(&dataset, Some(&selection)).expect("read compound element"),
+            expected[2 * item_size..3 * item_size]
+        );
+        let (bytes, shape) = read_selected_values_bytes(&dataset, Selection::from(1..3))
+            .expect("read compound range");
+        assert_eq!(shape, vec![2]);
+        assert_eq!(bytes, expected[item_size..3 * item_size]);
+
+        let meta = numeric_projection_meta();
+        assert_eq!(
+            read_projected_selection_bytes(&dataset, &meta, Some(&selection))
+                .expect("read projected element"),
+            2.5_f64.to_ne_bytes()
+        );
+        write_projected_selection_bytes(&dataset, &meta, Some(&selection), &9.5_f64.to_ne_bytes())
+            .expect("write projected element");
+        let mut updated = expected[2 * item_size..3 * item_size].to_vec();
+        updated[..size_of::<f64>()].copy_from_slice(&9.5_f64.to_ne_bytes());
+        assert_eq!(
+            read_selected_element_bytes(&dataset, Some(&selection)).expect("read updated element"),
+            updated
+        );
+
+        let file = dataset.file().expect("get HDF5 file");
+        let dtype = dataset.dtype().expect("get compound datatype");
+        let scalar = file
+            .new_dataset_builder()
+            .empty_as(&dtype.to_descriptor().expect("describe compound datatype"))
+            .shape(())
+            .create("scalar")
+            .expect("create compound scalar");
+        write_selected_element_bytes(&scalar, None, &expected[..item_size])
+            .expect("write compound scalar");
+        assert_eq!(
+            read_selected_element_bytes(&scalar, None).expect("read compound scalar"),
+            expected[..item_size]
+        );
+        assert_eq!(
+            read_projected_scalar::<f64>(&scalar, &meta).expect("read projected scalar"),
+            0.5
+        );
+        assert_eq!(
+            read_projected_selection_bytes(&scalar, &meta, None).expect("read scalar field bytes"),
+            0.5_f64.to_ne_bytes()
+        );
+    }
 
     fn numeric_projection_meta() -> DatasetMeta {
         DatasetMeta {
@@ -861,5 +1145,28 @@ mod tests {
         )
         .expect("decode projected strings");
         assert_eq!(decoded, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn projected_varlen_reclaim_still_runs_when_decoding_fails() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let (_temp, dataset) = unicode_projection_dataset(&["valid allocated string"]);
+        let before = VARLEN_RECLAIMS.get();
+        let mut scalar_bytes = read_dataset_raw_bytes(&dataset).expect("read scalar string");
+        assert!(<u64 as ProjectionDecode>::decode_scalar_buffer(
+            &TypeDescriptor::VarLenUnicode,
+            &mut scalar_bytes,
+        )
+        .is_err());
+        assert_eq!(VARLEN_RECLAIMS.get(), before + 1);
+
+        let mut vector_bytes = read_dataset_raw_bytes(&dataset).expect("read vector string");
+        assert!(<u64 as ProjectionDecode>::decode_value_buffer(
+            &TypeDescriptor::VarLenUnicode,
+            &[1],
+            &mut vector_bytes,
+        )
+        .is_err());
+        assert_eq!(VARLEN_RECLAIMS.get(), before + 2);
     }
 }

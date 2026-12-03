@@ -1,6 +1,7 @@
 use hdf5_metno::{
     datatype::Datatype,
     from_id,
+    sync::sync,
     types::{Reference, TypeDescriptor},
     Attribute, Error,
 };
@@ -26,16 +27,20 @@ fn detect_reference_descriptor(dtype: &Datatype) -> Result<TypeDescriptor, Error
 }
 
 fn fallback_type_descriptor(dtype: &Datatype) -> Result<TypeDescriptor, Error> {
-    match unsafe { H5Tget_class(dtype.id()) } {
-        H5T_REFERENCE => detect_reference_descriptor(dtype),
-        H5T_VLEN => {
-            let super_dtype = unsafe { from_id::<Datatype>(H5Tget_super(dtype.id())) }?;
-            Ok(TypeDescriptor::VarLenArray(Box::new(
-                type_descriptor_for_dtype(&super_dtype)?,
-            )))
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        match unsafe { H5Tget_class(dtype.id()) } {
+            H5T_REFERENCE => detect_reference_descriptor(dtype),
+            H5T_VLEN => {
+                let super_dtype = unsafe { from_id::<Datatype>(H5Tget_super(dtype.id())) }?;
+                Ok(TypeDescriptor::VarLenArray(Box::new(
+                    type_descriptor_for_dtype(&super_dtype)?,
+                )))
+            }
+            _ => Err(Error::from("Unsupported datatype class")),
         }
-        _ => Err(Error::from("Unsupported datatype class")),
-    }
+    })
 }
 
 pub(super) fn type_descriptor_for_dtype(dtype: &Datatype) -> Result<TypeDescriptor, Error> {
@@ -60,5 +65,30 @@ pub fn attribute_type_description(attr: &Attribute) -> Result<String, Error> {
             Ok(format!("opaque[{} bytes]", attr.dtype()?.size()))
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_descriptors_use_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        for descriptor in [
+            TypeDescriptor::Reference(Reference::Object),
+            TypeDescriptor::Reference(Reference::Region),
+            TypeDescriptor::Reference(Reference::Std),
+            TypeDescriptor::VarLenArray(Box::new(TypeDescriptor::Unsigned(
+                hdf5_metno::types::IntSize::U2,
+            ))),
+        ] {
+            let dtype = Datatype::from_descriptor(&descriptor).expect("create dtype");
+            assert_eq!(
+                fallback_type_descriptor(&dtype).expect("resolve fallback"),
+                descriptor
+            );
+        }
     }
 }

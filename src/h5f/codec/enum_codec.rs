@@ -1,4 +1,4 @@
-use hdf5_metno::h5check;
+use hdf5_metno::{h5check, sync::sync};
 use hdf5_metno::{types::EnumType, Attribute, Group, H5Type};
 use hdf5_metno_sys::h5a::H5Awrite;
 
@@ -357,8 +357,12 @@ fn write_enum_array<T>(attr: &Attribute, values: Vec<T>) -> Result<(), AppError>
 
 fn write_enum_memory<T>(attr: &Attribute, values: &[T]) -> Result<(), AppError> {
     let dtype = attr.dtype()?;
-    h5check(unsafe { H5Awrite(attr.id(), dtype.id(), values.as_ptr().cast()) })
-        .map_err(|e| AppError::EditError(format!("Failed to write attribute: {}", e)))?;
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        h5check(unsafe { H5Awrite(attr.id(), dtype.id(), values.as_ptr().cast()) })
+    })
+    .map_err(|e| AppError::EditError(format!("Failed to write attribute: {}", e)))?;
     Ok(())
 }
 
@@ -411,6 +415,38 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn writes_enum_attributes_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let enum_type = color_enum();
+        let descriptor = TypeDescriptor::Enum(enum_type.clone());
+        let scalar = file
+            .new_attr_builder()
+            .empty_as(&descriptor)
+            .create("scalar")
+            .expect("create scalar");
+        super::write_enum_scalar_attr_from_text(&scalar, "GREEN", &enum_type)
+            .expect("write scalar");
+        assert_eq!(
+            crate::h5f::read_attr_memory_bytes(&scalar).expect("read scalar"),
+            [2]
+        );
+
+        let array = file
+            .new_attr_builder()
+            .empty_as(&descriptor)
+            .shape([2])
+            .create("array")
+            .expect("create array");
+        super::write_enum_1d_attr_from_text(&array, "BLUE\nRED", &enum_type).expect("write array");
+        assert_eq!(
+            crate::h5f::read_attr_memory_bytes(&array).expect("read array"),
+            [3, 1]
+        );
     }
 
     #[test]

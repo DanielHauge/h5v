@@ -2,6 +2,7 @@ use std::{ffi::c_void, slice};
 
 use hdf5_metno::{
     h5check,
+    sync::sync,
     types::{self, CompoundType, Reference, TypeDescriptor},
     Attribute, Error, ObjectReference1, ObjectReference2,
 };
@@ -321,13 +322,17 @@ pub(super) fn render_varlen_attr_values(
             comma_separated_groups(rendered)
         })
     })();
-    let reclaim_result = h5check(unsafe {
-        H5Treclaim(
-            dtype.id(),
-            space.id(),
-            H5P_DEFAULT,
-            bytes.as_mut_ptr().cast(),
-        )
+    let reclaim_result = sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        h5check(unsafe {
+            H5Treclaim(
+                dtype.id(),
+                space.id(),
+                H5P_DEFAULT,
+                bytes.as_mut_ptr().cast(),
+            )
+        })
     })
     .map(|_| ());
 
@@ -337,5 +342,36 @@ pub(super) fn render_varlen_attr_values(
         (_, Err(error)) => Err(Error::from(format!(
             "Failed to reclaim varlen attribute memory: {error}"
         ))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaims_varlen_attribute_memory_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let attr = file
+            .new_attr::<types::VarLenArray<u16>>()
+            .shape([2])
+            .create("values")
+            .expect("create attr");
+        attr.write_raw(&[
+            types::VarLenArray::from_slice(&[1_u16, 2]),
+            types::VarLenArray::from_slice(&[3_u16]),
+        ])
+        .expect("write attr");
+        let spans =
+            render_varlen_attr_values(&attr, &TypeDescriptor::Unsigned(types::IntSize::U2), false)
+                .expect("render and reclaim");
+        let text = spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(text, "[1, 2], [3]");
     }
 }

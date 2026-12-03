@@ -2,6 +2,7 @@ use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
 use hdf5_metno::{
     plist::file_access::FileCloseDegree,
+    sync::sync,
     types::{IntSize, TypeDescriptor, VarLenUnicode},
     Dataset, File, Group, LinkType, LocationType, OpenMode,
 };
@@ -488,7 +489,13 @@ fn build_dataset_node(wrapped_ds: DSType) -> Result<Option<Node>, hdf5_metno::Er
         .dataset(&name)
         .ok()
         .and_then(|dataset| dataset.dtype().ok())
-        .is_some_and(|dtype| unsafe { H5Tget_class(dtype.id()) == H5T_COMPOUND });
+        .is_some_and(|dtype| {
+            sync(|| {
+                #[cfg(test)]
+                assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+                unsafe { H5Tget_class(dtype.id()) == H5T_COMPOUND }
+            })
+        });
     let identity = DatasetIdentity {
         display_name,
         is_link,

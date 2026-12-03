@@ -1,4 +1,4 @@
-use hdf5_metno::h5check;
+use hdf5_metno::{h5check, sync::sync};
 use hdf5_metno::{
     types::{TypeDescriptor, VarLenAscii, VarLenUnicode},
     Attribute, Group,
@@ -243,8 +243,12 @@ pub(crate) fn encode_fixed_string_value(
 
 pub(crate) fn write_fixed_string_memory(attr: &Attribute, bytes: &[u8]) -> Result<(), AppError> {
     let dtype = attr.dtype()?;
-    h5check(unsafe { H5Awrite(attr.id(), dtype.id(), bytes.as_ptr().cast()) })
-        .map_err(|e| AppError::EditError(format!("Failed to write attribute: {}", e)))?;
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        h5check(unsafe { H5Awrite(attr.id(), dtype.id(), bytes.as_ptr().cast()) })
+    })
+    .map_err(|e| AppError::EditError(format!("Failed to write attribute: {}", e)))?;
     Ok(())
 }
 
@@ -316,6 +320,31 @@ fn read_fixed_string_1d_values(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::{decode_fixed_string_value, encode_fixed_string_value};
+
+    #[test]
+    fn writes_fixed_strings_and_reports_native_errors_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        {
+            let file = hdf5_metno::File::create(temp.path()).expect("create file");
+            let attr = file
+                .new_attr_builder()
+                .empty_as(&hdf5_metno::types::TypeDescriptor::FixedAscii(5))
+                .create("text")
+                .expect("create attr");
+            super::write_fixed_string_scalar_attr_from_text(&attr, "abc", 5, true)
+                .expect("write attr");
+            assert_eq!(
+                super::format_fixed_string_scalar(&attr, 5, true).expect("read attr"),
+                "abc"
+            );
+        }
+        let file = hdf5_metno::File::open(temp.path()).expect("open read-only file");
+        let attr = file.attr("text").expect("open attr");
+        let error = super::write_fixed_string_scalar_attr_from_text(&attr, "def", 5, true)
+            .expect_err("read-only write must fail");
+        assert!(error.to_string().contains("Failed to write attribute"));
+    }
 
     #[test]
     fn fixed_ascii_runtime_encoding_and_decoding_roundtrip() {

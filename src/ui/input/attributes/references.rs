@@ -1,6 +1,6 @@
 use std::{ffi::CStr, os::raw::c_char, ptr};
 
-use hdf5_metno::{types::Reference, Attribute, ObjectReference1, ReferencedObject};
+use hdf5_metno::{sync::sync, types::Reference, Attribute, ObjectReference1, ReferencedObject};
 use hdf5_metno_sys::{
     h5::hsize_t,
     h5p::H5P_DEFAULT,
@@ -86,6 +86,8 @@ fn read_single_reference_bytes<const N: usize>(attr: &Attribute) -> Result<[u8; 
 }
 
 fn read_region_bounds(space_id: i64) -> Result<(Vec<usize>, Vec<usize>, bool), AppError> {
+    #[cfg(test)]
+    assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
     let ndims = unsafe { H5Sget_simple_extent_ndims(space_id) };
     if ndims < 0 {
         return Err(AppError::EditError(
@@ -143,47 +145,51 @@ fn resolve_std_reference_target(attr: &Attribute) -> Result<ReferenceNavigationT
     let reference_bytes =
         read_single_reference_bytes::<{ std::mem::size_of::<H5R_ref_t>() }>(attr)?;
     let reference = reference_bytes.as_ptr().cast::<H5R_ref_t>();
-    match unsafe { H5Rget_type(reference) } {
-        H5R_OBJECT2 => Ok(ReferenceNavigationTarget::Object {
-            path: read_hdf5_name(
-                |name, size| unsafe {
-                    H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
-                },
-                "reference target path",
-            )?,
-            attr_name: None,
-        }),
-        H5R_DATASET_REGION2 => {
-            let path = read_hdf5_name(
-                |name, size| unsafe {
-                    H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
-                },
-                "reference target path",
-            )?;
-            let space_id = unsafe { H5Ropen_region(reference, H5P_DEFAULT, H5P_DEFAULT) };
-            if space_id < 0 {
-                return Err(AppError::EditError(
-                    "Failed to open referenced dataset region".to_string(),
-                ));
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        match unsafe { H5Rget_type(reference) } {
+            H5R_OBJECT2 => Ok(ReferenceNavigationTarget::Object {
+                path: read_hdf5_name(
+                    |name, size| unsafe {
+                        H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
+                    },
+                    "reference target path",
+                )?,
+                attr_name: None,
+            }),
+            H5R_DATASET_REGION2 => {
+                let path = read_hdf5_name(
+                    |name, size| unsafe {
+                        H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
+                    },
+                    "reference target path",
+                )?;
+                let space_id = unsafe { H5Ropen_region(reference, H5P_DEFAULT, H5P_DEFAULT) };
+                if space_id < 0 {
+                    return Err(AppError::EditError(
+                        "Failed to open referenced dataset region".to_string(),
+                    ));
+                }
+                read_region_target_from_space(path, space_id)
             }
-            read_region_target_from_space(path, space_id)
+            H5R_ATTR => Ok(ReferenceNavigationTarget::Object {
+                path: read_hdf5_name(
+                    |name, size| unsafe {
+                        H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
+                    },
+                    "attribute owner path",
+                )?,
+                attr_name: Some(read_hdf5_name(
+                    |name, size| unsafe { H5Rget_attr_name(reference, name, size) as isize },
+                    "attribute target name",
+                )?),
+            }),
+            _ => Err(AppError::EditError(
+                "Unsupported reference target type".to_string(),
+            )),
         }
-        H5R_ATTR => Ok(ReferenceNavigationTarget::Object {
-            path: read_hdf5_name(
-                |name, size| unsafe {
-                    H5Rget_obj_name(reference, H5P_DEFAULT, name, size) as isize
-                },
-                "attribute owner path",
-            )?,
-            attr_name: Some(read_hdf5_name(
-                |name, size| unsafe { H5Rget_attr_name(reference, name, size) as isize },
-                "attribute target name",
-            )?),
-        }),
-        _ => Err(AppError::EditError(
-            "Unsupported reference target type".to_string(),
-        )),
-    }
+    })
 }
 
 fn resolve_region_reference_target(
@@ -193,19 +199,23 @@ fn resolve_region_reference_target(
     let reference_bytes =
         read_single_reference_bytes::<{ std::mem::size_of::<hdset_reg_ref_t>() }>(attr)?;
     let reference = reference_bytes.as_ptr().cast();
-    let path = read_hdf5_name(
-        |name, size| unsafe {
-            H5Rget_name(file.id(), H5R_DATASET_REGION1, reference, name, size) as isize
-        },
-        "reference target path",
-    )?;
-    let space_id = unsafe { H5Rget_region(file.id(), H5R_DATASET_REGION1, reference) };
-    if space_id < 0 {
-        return Err(AppError::EditError(
-            "Failed to open referenced dataset region".to_string(),
-        ));
-    }
-    read_region_target_from_space(path, space_id)
+    sync(|| {
+        #[cfg(test)]
+        assert!(hdf5_metno_sys::LOCK.is_owned_by_current_thread());
+        let path = read_hdf5_name(
+            |name, size| unsafe {
+                H5Rget_name(file.id(), H5R_DATASET_REGION1, reference, name, size) as isize
+            },
+            "reference target path",
+        )?;
+        let space_id = unsafe { H5Rget_region(file.id(), H5R_DATASET_REGION1, reference) };
+        if space_id < 0 {
+            return Err(AppError::EditError(
+                "Failed to open referenced dataset region".to_string(),
+            ));
+        }
+        read_region_target_from_space(path, space_id)
+    })
 }
 
 pub(super) fn select_dataset_region_axes(
@@ -477,6 +487,166 @@ pub(super) fn navigate_reference_attribute_value(
         }
         ReferenceNavigationTarget::DatasetRegion(target) => {
             navigate_dataset_region_target(state, &target)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use hdf5_metno::{h5check, types::TypeDescriptor, ObjectReference2};
+    use hdf5_metno_sys::{
+        h5a::H5Awrite,
+        h5r::{H5Rcreate, H5Rcreate_attr, H5Rcreate_region, H5Rdestroy},
+    };
+
+    use super::*;
+
+    #[test]
+    fn resolves_standard_object_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        file.create_group("target").expect("create target");
+        let reference = file
+            .reference::<ObjectReference2>("target")
+            .expect("create reference");
+        let attr = file
+            .new_attr::<ObjectReference2>()
+            .create("reference")
+            .expect("create attr");
+        attr.write_scalar(&reference).expect("write reference");
+
+        let target = resolve_std_reference_target(&attr).expect("resolve reference");
+        assert!(
+            matches!(target, ReferenceNavigationTarget::Object { path, attr_name: None } if path == "/target")
+        );
+    }
+
+    #[test]
+    fn resolves_legacy_region_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let dataset = file
+            .new_dataset::<u8>()
+            .shape([4, 5])
+            .create("target")
+            .expect("create target");
+        let space = dataset
+            .space()
+            .expect("get space")
+            .select((1..3, 2..5))
+            .expect("select region");
+        let attr = file
+            .new_attr_builder()
+            .empty_as(&TypeDescriptor::Reference(Reference::Region))
+            .create("reference")
+            .expect("create attr");
+        sync(|| {
+            let mut reference = [0_u8; std::mem::size_of::<hdset_reg_ref_t>()];
+            h5check(unsafe {
+                H5Rcreate(
+                    reference.as_mut_ptr().cast(),
+                    file.id(),
+                    c"/target".as_ptr(),
+                    H5R_DATASET_REGION1,
+                    space.id(),
+                )
+            })
+            .expect("create reference");
+            h5check(unsafe {
+                H5Awrite(
+                    attr.id(),
+                    attr.dtype().expect("get dtype").id(),
+                    reference.as_ptr().cast(),
+                )
+            })
+            .expect("write reference");
+        });
+
+        let target = resolve_region_reference_target(&attr).expect("resolve reference");
+        let ReferenceNavigationTarget::DatasetRegion(target) = target else {
+            panic!("expected region")
+        };
+        assert_eq!(target.path, "/target");
+        assert_eq!(target.start, [1, 2]);
+        assert_eq!(target.end, [2, 4]);
+        assert!(!target.approximate);
+    }
+
+    #[test]
+    fn resolves_standard_region_and_attribute_with_shared_hdf5_lock() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create file");
+        let dataset = file
+            .new_dataset::<u8>()
+            .shape([4, 5])
+            .create("target")
+            .expect("create target");
+        dataset
+            .new_attr::<u8>()
+            .create("value")
+            .expect("create target attr")
+            .write_scalar(&7)
+            .expect("write target attr");
+        let space = dataset.space().expect("get space");
+        for is_region in [true, false] {
+            let name = if is_region { "region" } else { "attribute" };
+            let attr = file
+                .new_attr_builder()
+                .empty_as(&TypeDescriptor::Reference(Reference::Std))
+                .create(name)
+                .expect("create reference attr");
+            sync(|| {
+                let mut reference = H5R_ref_t::default();
+                h5check(unsafe {
+                    if is_region {
+                        H5Rcreate_region(
+                            file.id(),
+                            c"/target".as_ptr(),
+                            space.id(),
+                            H5P_DEFAULT,
+                            &mut reference,
+                        )
+                    } else {
+                        H5Rcreate_attr(
+                            file.id(),
+                            c"/target".as_ptr(),
+                            c"value".as_ptr(),
+                            H5P_DEFAULT,
+                            &mut reference,
+                        )
+                    }
+                })
+                .expect("create reference");
+                let result = h5check(unsafe {
+                    H5Awrite(
+                        attr.id(),
+                        attr.dtype().expect("get dtype").id(),
+                        (&reference as *const H5R_ref_t).cast(),
+                    )
+                });
+                h5check(unsafe { H5Rdestroy(&mut reference) }).expect("destroy fixture reference");
+                result.expect("write reference");
+            });
+
+            let target = resolve_std_reference_target(&attr).expect("resolve reference");
+            match target {
+                ReferenceNavigationTarget::DatasetRegion(target) => {
+                    assert!(is_region);
+                    assert_eq!(target.path, "/target");
+                    assert_eq!(target.start, [0, 0]);
+                    assert_eq!(target.end, [3, 4]);
+                    assert!(!target.approximate);
+                }
+                ReferenceNavigationTarget::Object { path, attr_name } => {
+                    assert!(!is_region);
+                    assert_eq!(path, "/target");
+                    assert_eq!(attr_name.as_deref(), Some("value"));
+                }
+            }
         }
     }
 }
