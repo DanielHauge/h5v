@@ -81,9 +81,11 @@ fn preview_axis_scale_supported(state: &AppState<'_>, x_axis: bool) -> bool {
 }
 
 fn scale_value(scale: ChartAxisScale, value: f64) -> f64 {
-    (scale == ChartAxisScale::SymLog)
-        .then(|| symlog(value))
-        .unwrap_or(value)
+    if scale == ChartAxisScale::SymLog {
+        symlog(value)
+    } else {
+        value
+    }
 }
 
 fn axis_label(scale: ChartAxisScale, value: f64) -> String {
@@ -1191,6 +1193,8 @@ fn render_chart_widget(
     f.render_widget(chart, *chart_area);
 }
 
+// Preserve the established image renderer interface and its explicit inputs.
+#[allow(clippy::too_many_arguments)]
 pub fn render_image_chart(
     buffer: &mut [u8],
     width: u32,

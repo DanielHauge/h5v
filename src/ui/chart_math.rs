@@ -338,8 +338,10 @@ mod tests {
     #[test]
     fn formats_axis_numbers_by_mode_and_boundary() {
         let snapshot = crate::configure::snapshot_config();
-        let mut settings = crate::configure::ChartSettings::default();
-        settings.axis_numbers = crate::configure::AxisNumberFormat::Auto;
+        let mut settings = crate::configure::ChartSettings {
+            axis_numbers: crate::configure::AxisNumberFormat::Auto,
+            ..Default::default()
+        };
         crate::configure::set_chart_settings(&settings);
         assert_eq!(format_axis_number(1e-3), "1e-3");
         assert_eq!(format_axis_number(1e-2), "0.01");

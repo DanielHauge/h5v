@@ -534,7 +534,7 @@ fn materialize_dataset_meta(
         _ => None,
     };
     let meta = build_dataset_meta(
-        &dataset,
+        dataset,
         identity.display_name,
         identity.is_link,
         identity.link_name,
@@ -906,7 +906,7 @@ mod tests {
                 for suffix in [
                     suffix.to_string(),
                     suffix.to_ascii_uppercase(),
-                    format!("{}{}", &suffix[..1].to_ascii_uppercase(), &suffix[1..]),
+                    format!("{}{}", suffix[..1].to_ascii_uppercase(), &suffix[1..]),
                 ] {
                     let name = format!("photo.backup.{suffix}");
                     let meta = image_meta(&dataset, &name);

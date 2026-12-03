@@ -513,221 +513,6 @@ fn copy_preview_content(state: &mut AppState<'_>) -> Result<EventResult, AppErro
     copy_chart_preview(state, &ds_path, selection, data_preview)
 }
 
-#[cfg(test)]
-mod tests {
-    use ratatui::crossterm::event::KeyCode;
-
-    use crate::ui::state::direct_content_preview_page;
-
-    use super::histogram_history_direction;
-
-    #[test]
-    fn direct_content_preview_page_matches_paged_string_rendering() {
-        assert_eq!(direct_content_preview_page(&[100], 8, false, 50), (50, 128));
-        assert_eq!(
-            direct_content_preview_page(&[100], 8, false, 500),
-            (99, 128)
-        );
-    }
-
-    #[test]
-    fn direct_content_preview_page_uses_absolute_opaque_byte_rows() {
-        assert_eq!(
-            direct_content_preview_page(&[100], 8, true, 50),
-            (784, 1024)
-        );
-    }
-
-    #[test]
-    fn histogram_page_keys_map_to_history_directions() {
-        assert_eq!(histogram_history_direction(KeyCode::PageUp), Some(true));
-        assert_eq!(histogram_history_direction(KeyCode::PageDown), Some(false));
-        assert_eq!(histogram_history_direction(KeyCode::Home), None);
-    }
-
-    #[allow(clippy::unwrap_used)]
-    fn assert_rank_one_matrix_copy<T: hdf5_metno::H5Type + std::fmt::Display>(
-        dataset: &hdf5_metno::Dataset,
-        width: u16,
-        expected: &str,
-    ) {
-        use super::{selected_matrix_copy_text, EventResult};
-        use crate::data::MatrixValues;
-        use crate::ui::{
-            matrix::{render_matrix, DefaultMatrixResultRenderIntercept},
-            state::{AppToast, CachedMatrixViewport, MatrixViewportData, MatrixViewportWork},
-            test_support::{dataset_node, renderer_state},
-            tree_view::TreeItem,
-        };
-        use ratatui::{backend::TestBackend, Terminal};
-        use std::{cell::RefCell, rc::Rc, sync::mpsc::channel};
-
-        let node = Rc::new(RefCell::new(dataset_node(dataset)));
-        let meta = node.borrow_mut().ensure_dataset_meta().unwrap().clone();
-        let mut state = renderer_state();
-        state.treeview.push(TreeItem {
-            node: node.clone(),
-            parent: None,
-            load_more: false,
-            line: Default::default(),
-        });
-        state.matrix_view_state.row_offset = 1;
-        state.matrix_view_state.cursor_row = 1;
-        let (tx, rx) = channel();
-        state.matrix_viewport_state.tx_load = tx;
-        let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
-        let draw = |f: &mut ratatui::Frame, state: &mut crate::ui::state::AppState| {
-            render_matrix::<T>(
-                f,
-                &f.area(),
-                dataset,
-                &meta,
-                &mut node.borrow_mut(),
-                state,
-                DefaultMatrixResultRenderIntercept,
-            )
-            .unwrap();
-        };
-        terminal.draw(|f| draw(f, &mut state)).unwrap();
-        let MatrixViewportWork::Load(request) = rx.try_recv().unwrap() else {
-            panic!("expected renderer-issued viewport request");
-        };
-        assert_eq!(request.key.row_offset, 1);
-        assert_eq!(request.key.cols, usize::from((width - 4) / 24).min(6));
-        assert!(
-            matches!(selected_matrix_copy_text(&mut state), Err(EventResult::Toast(AppToast::Warning(message), false)) if message == "Matrix content is still loading")
-        );
-
-        let key = request.key.clone();
-        let values = request
-            .dataset
-            .matrix_values::<T>(request.selection)
-            .unwrap();
-        let data = MatrixViewportData::One(values.data.iter().map(ToString::to_string).collect());
-        let mut mismatched_key = key.clone();
-        mismatched_key.metadata_revision += 1;
-        state
-            .matrix_viewport_state
-            .cached
-            .push_back(CachedMatrixViewport {
-                key: mismatched_key,
-                data,
-            });
-        assert!(
-            matches!(selected_matrix_copy_text(&mut state), Err(EventResult::Toast(AppToast::Warning(message), false)) if message == "Matrix content is still loading")
-        );
-
-        state.matrix_viewport_state.cached.back_mut().unwrap().key = key;
-        state.matrix_viewport_state.pending_key = None;
-        terminal.draw(|f| draw(f, &mut state)).unwrap();
-        assert!(rx.try_recv().is_err(), "cached viewport should not reload");
-        assert!(state
-            .ui_layout
-            .matrix_cells
-            .iter()
-            .any(|cell| cell.row == 1));
-        assert!(
-            matches!(selected_matrix_copy_text(&mut state), Ok(text) if text == expected),
-            "selected row should be copied verbatim at width {width}"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn rank_one_matrix_copy_preserves_unicode_json_from_rendered_viewport() {
-        let _serial = crate::test_support::serial_test_guard();
-        let _hdf5 = crate::test_support::hdf5_test_guard();
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let file = hdf5_metno::File::create(temp.path()).unwrap();
-        let selected = r#"{"city":"東京 🦀", "escaped":"a\\b", "enabled":true}"#;
-        let values = ["first", "second", selected, "fourth", "fifth", "sixth"]
-            .map(|text| text.parse::<hdf5_metno::types::VarLenUnicode>().unwrap());
-        let dataset = file
-            .new_dataset_builder()
-            .with_data(&values)
-            .create("strings")
-            .unwrap();
-        for width in [64, 256, 20] {
-            assert_rank_one_matrix_copy::<hdf5_metno::types::VarLenUnicode>(
-                &dataset, width, selected,
-            );
-        }
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn rank_one_matrix_copy_reads_selected_numeric_row_from_rendered_viewport() {
-        let _serial = crate::test_support::serial_test_guard();
-        let _hdf5 = crate::test_support::hdf5_test_guard();
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let file = hdf5_metno::File::create(temp.path()).unwrap();
-        let dataset = file
-            .new_dataset_builder()
-            .with_data(&[10_u64, 20, 30, 40, 50, 60])
-            .create("numbers")
-            .unwrap();
-        assert_rank_one_matrix_copy::<u64>(&dataset, 64, "30");
-    }
-
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn image_copy_rejects_stale_frame_pending_image_and_failed_fallback() {
-        use super::{copy_preview_content, EventResult};
-        use crate::ui::{
-            state::{AppToast, ClipboardImageData, ImageLoadKey},
-            test_support::{dataset_node, renderer_state},
-            tree_view::TreeItem,
-        };
-        use std::{cell::RefCell, rc::Rc};
-
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let file = hdf5_metno::File::create(temp.path()).unwrap();
-        let dataset = file
-            .new_dataset_builder()
-            .with_data(&[1_u8, 2, 3])
-            .create("frames.png")
-            .unwrap();
-        let mut state = renderer_state();
-        state.treeview.push(TreeItem {
-            node: Rc::new(RefCell::new(dataset_node(&dataset))),
-            parent: None,
-            load_more: false,
-            line: Default::default(),
-        });
-        let key = ImageLoadKey {
-            generation: 0,
-            ds_path: dataset.name(),
-            idx: 0,
-            window_axis: None,
-            window_start: 0,
-            window_len: 0,
-        };
-        state.img_state.ds = Some(dataset.name());
-        state.img_state.current_key = Some(key.clone());
-        state.img_state.clipboard_image = Some(ClipboardImageData {
-            width: 1,
-            height: 1,
-            bytes: vec![0, 0, 0, 255],
-        });
-        state.img_state.idx_to_load = 1;
-        assert!(
-            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
-        );
-        state.img_state.idx_to_load = 0;
-        state.img_state.pending_keys.insert(key.clone());
-        assert!(
-            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
-        );
-        state
-            .img_state
-            .cache_failure(key, "Unable to decode image".into());
-        assert!(state.img_state.clipboard_image.is_none());
-        assert!(
-            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Unable to decode image")
-        );
-    }
-}
-
 fn selected_content_edit_request(
     state: &mut AppState<'_>,
 ) -> Result<ContentEditRequest, EventResult> {
@@ -1261,5 +1046,220 @@ pub fn handle_normal_content_event(
         },
         Event::Resize(_, _) => Ok(EventResult::Redraw),
         _ => Ok(EventResult::Continue),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::KeyCode;
+
+    use crate::ui::state::direct_content_preview_page;
+
+    use super::histogram_history_direction;
+
+    #[test]
+    fn direct_content_preview_page_matches_paged_string_rendering() {
+        assert_eq!(direct_content_preview_page(&[100], 8, false, 50), (50, 128));
+        assert_eq!(
+            direct_content_preview_page(&[100], 8, false, 500),
+            (99, 128)
+        );
+    }
+
+    #[test]
+    fn direct_content_preview_page_uses_absolute_opaque_byte_rows() {
+        assert_eq!(
+            direct_content_preview_page(&[100], 8, true, 50),
+            (784, 1024)
+        );
+    }
+
+    #[test]
+    fn histogram_page_keys_map_to_history_directions() {
+        assert_eq!(histogram_history_direction(KeyCode::PageUp), Some(true));
+        assert_eq!(histogram_history_direction(KeyCode::PageDown), Some(false));
+        assert_eq!(histogram_history_direction(KeyCode::Home), None);
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn assert_rank_one_matrix_copy<T: hdf5_metno::H5Type + std::fmt::Display>(
+        dataset: &hdf5_metno::Dataset,
+        width: u16,
+        expected: &str,
+    ) {
+        use super::{selected_matrix_copy_text, EventResult};
+        use crate::data::MatrixValues;
+        use crate::ui::{
+            matrix::{render_matrix, DefaultMatrixResultRenderIntercept},
+            state::{AppToast, CachedMatrixViewport, MatrixViewportData, MatrixViewportWork},
+            test_support::{dataset_node, renderer_state},
+            tree_view::TreeItem,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+        use std::{cell::RefCell, rc::Rc, sync::mpsc::channel};
+
+        let node = Rc::new(RefCell::new(dataset_node(dataset)));
+        let meta = node.borrow_mut().ensure_dataset_meta().unwrap().clone();
+        let mut state = renderer_state();
+        state.treeview.push(TreeItem {
+            node: node.clone(),
+            parent: None,
+            load_more: false,
+            line: Default::default(),
+        });
+        state.matrix_view_state.row_offset = 1;
+        state.matrix_view_state.cursor_row = 1;
+        let (tx, rx) = channel();
+        state.matrix_viewport_state.tx_load = tx;
+        let mut terminal = Terminal::new(TestBackend::new(width, 5)).unwrap();
+        let draw = |f: &mut ratatui::Frame, state: &mut crate::ui::state::AppState| {
+            render_matrix::<T>(
+                f,
+                &f.area(),
+                dataset,
+                &meta,
+                &mut node.borrow_mut(),
+                state,
+                DefaultMatrixResultRenderIntercept,
+            )
+            .unwrap();
+        };
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let MatrixViewportWork::Load(request) = rx.try_recv().unwrap() else {
+            panic!("expected renderer-issued viewport request");
+        };
+        assert_eq!(request.key.row_offset, 1);
+        assert_eq!(request.key.cols, usize::from((width - 4) / 24).min(6));
+        assert!(
+            matches!(selected_matrix_copy_text(&mut state), Err(EventResult::Toast(AppToast::Warning(message), false)) if message == "Matrix content is still loading")
+        );
+
+        let key = request.key.clone();
+        let values = request
+            .dataset
+            .matrix_values::<T>(request.selection)
+            .unwrap();
+        let data = MatrixViewportData::One(values.data.iter().map(ToString::to_string).collect());
+        let mut mismatched_key = key.clone();
+        mismatched_key.metadata_revision += 1;
+        state
+            .matrix_viewport_state
+            .cached
+            .push_back(CachedMatrixViewport {
+                key: mismatched_key,
+                data,
+            });
+        assert!(
+            matches!(selected_matrix_copy_text(&mut state), Err(EventResult::Toast(AppToast::Warning(message), false)) if message == "Matrix content is still loading")
+        );
+
+        state.matrix_viewport_state.cached.back_mut().unwrap().key = key;
+        state.matrix_viewport_state.pending_key = None;
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        assert!(rx.try_recv().is_err(), "cached viewport should not reload");
+        assert!(state
+            .ui_layout
+            .matrix_cells
+            .iter()
+            .any(|cell| cell.row == 1));
+        assert!(
+            matches!(selected_matrix_copy_text(&mut state), Ok(text) if text == expected),
+            "selected row should be copied verbatim at width {width}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn rank_one_matrix_copy_preserves_unicode_json_from_rendered_viewport() {
+        let _serial = crate::test_support::serial_test_guard();
+        let _hdf5 = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5_metno::File::create(temp.path()).unwrap();
+        let selected = r#"{"city":"東京 🦀", "escaped":"a\\b", "enabled":true}"#;
+        let values = ["first", "second", selected, "fourth", "fifth", "sixth"]
+            .map(|text| text.parse::<hdf5_metno::types::VarLenUnicode>().unwrap());
+        let dataset = file
+            .new_dataset_builder()
+            .with_data(&values)
+            .create("strings")
+            .unwrap();
+        for width in [64, 256, 20] {
+            assert_rank_one_matrix_copy::<hdf5_metno::types::VarLenUnicode>(
+                &dataset, width, selected,
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn rank_one_matrix_copy_reads_selected_numeric_row_from_rendered_viewport() {
+        let _serial = crate::test_support::serial_test_guard();
+        let _hdf5 = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5_metno::File::create(temp.path()).unwrap();
+        let dataset = file
+            .new_dataset_builder()
+            .with_data(&[10_u64, 20, 30, 40, 50, 60])
+            .create("numbers")
+            .unwrap();
+        assert_rank_one_matrix_copy::<u64>(&dataset, 64, "30");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn image_copy_rejects_stale_frame_pending_image_and_failed_fallback() {
+        use super::{copy_preview_content, EventResult};
+        use crate::ui::{
+            state::{AppToast, ClipboardImageData, ImageLoadKey},
+            test_support::{dataset_node, renderer_state},
+            tree_view::TreeItem,
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5_metno::File::create(temp.path()).unwrap();
+        let dataset = file
+            .new_dataset_builder()
+            .with_data(&[1_u8, 2, 3])
+            .create("frames.png")
+            .unwrap();
+        let mut state = renderer_state();
+        state.treeview.push(TreeItem {
+            node: Rc::new(RefCell::new(dataset_node(&dataset))),
+            parent: None,
+            load_more: false,
+            line: Default::default(),
+        });
+        let key = ImageLoadKey {
+            generation: 0,
+            ds_path: dataset.name(),
+            idx: 0,
+            window_axis: None,
+            window_start: 0,
+            window_len: 0,
+        };
+        state.img_state.ds = Some(dataset.name());
+        state.img_state.current_key = Some(key.clone());
+        state.img_state.clipboard_image = Some(ClipboardImageData {
+            width: 1,
+            height: 1,
+            bytes: vec![0, 0, 0, 255],
+        });
+        state.img_state.idx_to_load = 1;
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
+        );
+        state.img_state.idx_to_load = 0;
+        state.img_state.pending_keys.insert(key.clone());
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Image preview is still loading")
+        );
+        state
+            .img_state
+            .cache_failure(key, "Unable to decode image".into());
+        assert!(state.img_state.clipboard_image.is_none());
+        assert!(
+            matches!(copy_preview_content(&mut state).unwrap(), EventResult::Toast(AppToast::Warning(message), false) if message == "Unable to decode image")
+        );
     }
 }

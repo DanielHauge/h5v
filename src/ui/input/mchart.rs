@@ -163,16 +163,20 @@ pub(crate) fn handle_mchart_event(
                         state.multi_chart.cycle_view_mode();
                         Ok(EventResult::Redraw)
                     }
-                    Some(BoundAction::Action(MultiChartAction::ToggleXAxisScale)) => Ok(state
-                        .multi_chart
-                        .toggle_x_axis_scale()
-                        .then_some(EventResult::Redraw)
-                        .unwrap_or(EventResult::Continue)),
-                    Some(BoundAction::Action(MultiChartAction::ToggleYAxisScale)) => Ok(state
-                        .multi_chart
-                        .toggle_y_axis_scale()
-                        .then_some(EventResult::Redraw)
-                        .unwrap_or(EventResult::Continue)),
+                    Some(BoundAction::Action(MultiChartAction::ToggleXAxisScale)) => {
+                        Ok(if state.multi_chart.toggle_x_axis_scale() {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Continue
+                        })
+                    }
+                    Some(BoundAction::Action(MultiChartAction::ToggleYAxisScale)) => {
+                        Ok(if state.multi_chart.toggle_y_axis_scale() {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Continue
+                        })
+                    }
                     Some(BoundAction::Action(MultiChartAction::ZoomIn)) => {
                         Ok(if state.multi_chart.zoom_in(10.0) {
                             EventResult::Redraw

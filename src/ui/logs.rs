@@ -476,9 +476,9 @@ fn log_header_line(entry: &ParsedLogEntry) -> Line<'static> {
 }
 
 fn take_string(entry: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
-    entry.remove(key).and_then(|value| match value {
-        Value::String(value) => Some(value),
-        other => Some(format_value(&other)),
+    entry.remove(key).map(|value| match value {
+        Value::String(value) => value,
+        other => format_value(&other),
     })
 }
 

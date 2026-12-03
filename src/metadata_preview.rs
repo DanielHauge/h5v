@@ -1070,7 +1070,7 @@ pub(crate) mod tests {
                 bad.extend_from_slice(suffix);
                 assert!(arrow_schema_preview(&STANDARD.encode(bad)).is_none());
             }
-            if !modern && valid.len() % 8 != 0 {
+            if !modern && !valid.len().is_multiple_of(8) {
                 let mut bad_padding = valid.clone();
                 bad_padding.resize(bad_padding.len().next_multiple_of(8), 1);
                 assert!(arrow_schema_preview(&STANDARD.encode(bad_padding)).is_none());

@@ -718,11 +718,9 @@ fn render_direct_content_preview(
         .iter()
         .position(|entry| entry.key == key)
     {
-        let entry = state
-            .content_preview_state
-            .cached
-            .remove(index)
-            .expect("cached content index");
+        let Some(entry) = state.content_preview_state.cached.remove(index) else {
+            unreachable!("index came from the unchanged content cache");
+        };
         let text = entry.text.clone();
         state.content_preview_state.cached.push_back(entry);
         if paged && !meta.is_opaque() {

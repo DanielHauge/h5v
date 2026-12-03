@@ -5,10 +5,28 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=H5V_RELEASE_VERSION");
+    let release_version = match env::var("H5V_RELEASE_VERSION") {
+        Ok(version) => {
+            assert!(
+                is_semver(&version),
+                "H5V_RELEASE_VERSION must be a SemVer version without a v prefix"
+            );
+            Some(version)
+        }
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => panic!("invalid H5V_RELEASE_VERSION: {error}"),
+    };
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
 
     build_hdf5_zstd_filter(&manifest_dir);
+
+    if let Some(version) = release_version {
+        println!("cargo:rustc-env=H5V_GIT_VERSION={version}");
+        println!("cargo:rustc-env=H5V_GIT_VERSION_SHORT={version}");
+        return;
+    }
 
     if let Some(git_dir) = resolve_git_dir(&manifest_dir) {
         emit_git_rerun_hints(&git_dir);
@@ -31,6 +49,35 @@ fn main() {
 
     println!("cargo:rustc-env=H5V_GIT_VERSION={full_version}");
     println!("cargo:rustc-env=H5V_GIT_VERSION_SHORT={short_version}");
+}
+
+fn is_semver(version: &str) -> bool {
+    let (version, build) = version
+        .split_once('+')
+        .map_or((version, None), |(version, build)| (version, Some(build)));
+    let (core, prerelease) = version
+        .split_once('-')
+        .map_or((version, None), |(core, pre)| (core, Some(pre)));
+    let numeric = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    let identifiers = |value: &str, allow_leading_zero: bool| {
+        value.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (allow_leading_zero
+                    || !part.bytes().all(|byte| byte.is_ascii_digit())
+                    || numeric(part))
+        })
+    };
+    core.split('.').count() == 3
+        && core.split('.').all(numeric)
+        && prerelease.is_none_or(|value| identifiers(value, false))
+        && build.is_none_or(|value| identifiers(value, true))
 }
 
 fn build_hdf5_zstd_filter(manifest_dir: &Path) {

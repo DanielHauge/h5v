@@ -413,15 +413,19 @@ impl MultiChartState {
         } else {
             self.y_axis_scale
         };
-        self.axis_scale_is_available(x_axis, scale)
-            .then_some(scale)
-            .unwrap_or(ChartAxisScale::Linear)
+        if self.axis_scale_is_available(x_axis, scale) {
+            scale
+        } else {
+            ChartAxisScale::Linear
+        }
     }
 
     fn supported_axis_scale(&self, x_axis: bool, scale: ChartAxisScale) -> ChartAxisScale {
-        (matches!(scale, ChartAxisScale::Linear) || self.axis_supports_log_scale(x_axis))
-            .then_some(scale)
-            .unwrap_or(ChartAxisScale::Linear)
+        if matches!(scale, ChartAxisScale::Linear) || self.axis_supports_log_scale(x_axis) {
+            scale
+        } else {
+            ChartAxisScale::Linear
+        }
     }
 
     fn axis_supports_log_scale(&self, x_axis: bool) -> bool {
@@ -474,7 +478,7 @@ impl MultiChartState {
         } else {
             self.effective_y_axis_scale()
         };
-        let next = [
+        let Some(next) = [
             ChartAxisScale::Linear,
             ChartAxisScale::Logarithmic,
             ChartAxisScale::SymLog,
@@ -483,8 +487,9 @@ impl MultiChartState {
         .cycle()
         .skip_while(|scale| *scale != current)
         .skip(1)
-        .find(|scale| self.axis_scale_is_available(x_axis, *scale))
-        .expect("linear scale is always available");
+        .find(|scale| self.axis_scale_is_available(x_axis, *scale)) else {
+            unreachable!("linear scale is always available in the scale cycle");
+        };
         if x_axis {
             self.set_x_axis_scale(next);
         } else {

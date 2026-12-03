@@ -591,10 +591,10 @@ pub fn handle_input_event(state: &mut AppState<'_>, event: Event) -> Result<Even
                                 return Ok(EventResult::Redraw);
                             }
                         }
-                        KeyCode::End | KeyCode::Char('G') => {
-                            if state.logs_set_scroll(state.logs_max_scroll()) {
-                                return Ok(EventResult::Redraw);
-                            }
+                        KeyCode::End | KeyCode::Char('G')
+                            if state.logs_set_scroll(state.logs_max_scroll()) =>
+                        {
+                            return Ok(EventResult::Redraw);
                         }
                         _ => {}
                     }
@@ -687,10 +687,8 @@ pub fn handle_input_event(state: &mut AppState<'_>, event: Event) -> Result<Even
                                 return Ok(EventResult::Redraw);
                             }
                         }
-                        KeyCode::End | KeyCode::Char('G') => {
-                            if state.help_last_section() {
-                                return Ok(EventResult::Redraw);
-                            }
+                        KeyCode::End | KeyCode::Char('G') if state.help_last_section() => {
+                            return Ok(EventResult::Redraw);
                         }
                         _ => {}
                     }

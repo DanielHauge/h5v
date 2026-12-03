@@ -46,7 +46,7 @@ pub(crate) fn parse_selected_theme(h5v: &Table) -> LuaResult<ThemeHandle> {
     };
     resolve_theme_handle(h5v, &theme_value).ok_or_else(|| {
         let mut available = available_theme_names()
-            .into_iter()
+            .iter()
             .map(|name| (*name).to_string())
             .collect::<Vec<_>>();
         if let Some(definitions) = theme_definitions(h5v) {
@@ -110,7 +110,7 @@ pub(crate) fn build_theme_table(lua: &Lua, h5v: &Table) -> LuaResult<Table> {
                 }
             }
             register_definitions.raw_set(handle.as_str(), definition.clone())?;
-            Ok(lua.create_string(handle.as_str())?)
+            lua.create_string(handle.as_str())
         })?,
     )?;
 

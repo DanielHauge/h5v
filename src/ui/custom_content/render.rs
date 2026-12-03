@@ -296,7 +296,7 @@ fn padded_line_spans(
 fn table_cell_style(row_index: usize, column_index: usize) -> Style {
     let bg = if row_index == 0 {
         configure::themed_color(|colors| colors.surface.bg_val3)
-    } else if (row_index + column_index) % 2 == 0 {
+    } else if (row_index + column_index).is_multiple_of(2) {
         configure::themed_color(|colors| colors.surface.bg_val2)
     } else {
         configure::themed_color(|colors| colors.surface.bg_val1)
@@ -348,6 +348,8 @@ fn render_separator(
     }
 }
 
+// Keep the established renderer interface; grouping arguments would be a redesign.
+#[allow(clippy::too_many_arguments)]
 fn render_split(
     direction: LuaSplitDirection,
     ratio_millis: u16,

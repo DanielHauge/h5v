@@ -36,6 +36,8 @@ pub enum DatasetHandle {
 }
 
 #[derive(Debug, Clone)]
+// Keep metadata inline to preserve the established node layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum DatasetMetaState {
     Pending(DatasetIdentity),
     Loaded(DatasetMeta),

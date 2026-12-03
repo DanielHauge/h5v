@@ -140,6 +140,8 @@ pub(super) fn build_heatmap_page(
     }
 }
 
+// Keep the established pair-of-axis-ranges return interface.
+#[allow(clippy::type_complexity)]
 pub(super) fn bounded_heatmap_page_ranges(
     source_rows: usize,
     source_cols: usize,

@@ -135,11 +135,13 @@ impl AppState<'_> {
             current.borrow_mut().view_loaded = (index + 50) as u32;
             current = next;
         }
-        if expand_target && current.borrow().is_expandable() && !current.borrow().read {
-            if current.borrow().load_error.is_none() {
-                self.request_tree_children(current);
-                return Ok(false);
-            }
+        if expand_target
+            && current.borrow().is_expandable()
+            && !current.borrow().read
+            && current.borrow().load_error.is_none()
+        {
+            self.request_tree_children(current);
+            return Ok(false);
         }
         if expand_target {
             current.borrow_mut().expanded = true;
@@ -222,7 +224,10 @@ impl AppState<'_> {
         };
         if reference_target_requires_attributes_focus(attr_name.as_deref()) {
             self.focus = Focus::Attributes;
-            self.select_attribute_by_name(attr_name.as_deref().expect("attribute target exists"))?;
+            let Some(attr_name) = attr_name.as_deref() else {
+                unreachable!("attributes focus requires an attribute target");
+            };
+            self.select_attribute_by_name(attr_name)?;
         }
         Ok(())
     }

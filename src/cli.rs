@@ -18,18 +18,13 @@ use crate::{
     GIT_VERSION,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliReadMode {
     Standard,
     Swmr,
     Snapshot,
+    #[default]
     Auto,
-}
-
-impl Default for CliReadMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl From<CliReadMode> for ReadOpenMode {
@@ -204,13 +199,11 @@ pub(crate) fn init_plugin_scaffold(path: &std::path::Path) -> Result<String, App
                 plugin_root.display()
             ))
         })?;
-    if plugin_root.exists() {
-        if !plugin_root.is_dir() {
-            return Err(AppError::FileError(format!(
-                "Plugin path '{}' already exists and is not a directory",
-                plugin_root.display()
-            )));
-        }
+    if plugin_root.exists() && !plugin_root.is_dir() {
+        return Err(AppError::FileError(format!(
+            "Plugin path '{}' already exists and is not a directory",
+            plugin_root.display()
+        )));
     }
 
     fs::create_dir_all(plugin_root.join("lua"))?;

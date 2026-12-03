@@ -190,82 +190,6 @@ fn heatmap_value_summary_span(
     }
 }
 
-#[cfg(test)]
-mod boolean_tests {
-    use super::heatmap_value_summary_span;
-    use crate::ui::{state::HeatmapRegionSelection, test_support::assert_text_color};
-    use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
-        widgets::{Paragraph, Widget},
-    };
-
-    #[test]
-    fn boolean_heatmap_detail_only_labels_single_values_as_boolean() {
-        let _serial = crate::test_support::serial_test_guard();
-        let area = Rect::new(0, 0, 50, 1);
-        for (value, text) in [(0.0, "false"), (1.0, "true")] {
-            let region = HeatmapRegionSelection {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-                min: value,
-                max: value,
-                mean: value,
-                stddev: 0.0,
-            };
-            let mut buffer = Buffer::empty(area);
-            Paragraph::new(ratatui::text::Line::from(heatmap_value_summary_span(
-                &region, true,
-            )))
-            .render(area, &mut buffer);
-            assert_text_color(
-                &buffer,
-                area,
-                text,
-                crate::configure::themed_color(|colors| colors.text.bool_value),
-            );
-            assert_eq!(
-                heatmap_value_summary_span(&region, false).content,
-                format!("value={value:.6}")
-            );
-            let strip = HeatmapRegionSelection {
-                width: 2,
-                ..region.clone()
-            };
-            assert_eq!(
-                heatmap_value_summary_span(&strip, true).content,
-                format!("value={value:.6}")
-            );
-            let region = HeatmapRegionSelection {
-                width: 2,
-                height: 2,
-                mean: 0.5,
-                ..region
-            };
-            assert_eq!(
-                heatmap_value_summary_span(&region, true).content,
-                "mean=0.500000 stddev=0.000000"
-            );
-        }
-        let unexpected = HeatmapRegionSelection {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-            min: 2.0,
-            max: 2.0,
-            mean: 2.0,
-            stddev: 0.0,
-        };
-        assert_eq!(
-            heatmap_value_summary_span(&unexpected, true).content,
-            "value=2.000000"
-        );
-    }
-}
-
 pub(super) fn render_heatmap_region_panel(
     f: &mut Frame,
     area: &Rect,
@@ -722,5 +646,81 @@ fn render_heatmap_legend_plot(
         let dyn_img = DynamicImage::ImageRgb8(image);
         let mut protocol = state.multi_chart.picker.new_resize_protocol(dyn_img);
         f.render_stateful_widget(StatefulImage::default(), *area, &mut protocol);
+    }
+}
+
+#[cfg(test)]
+mod boolean_tests {
+    use super::heatmap_value_summary_span;
+    use crate::ui::{state::HeatmapRegionSelection, test_support::assert_text_color};
+    use ratatui::{
+        buffer::Buffer,
+        layout::Rect,
+        widgets::{Paragraph, Widget},
+    };
+
+    #[test]
+    fn boolean_heatmap_detail_only_labels_single_values_as_boolean() {
+        let _serial = crate::test_support::serial_test_guard();
+        let area = Rect::new(0, 0, 50, 1);
+        for (value, text) in [(0.0, "false"), (1.0, "true")] {
+            let region = HeatmapRegionSelection {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                min: value,
+                max: value,
+                mean: value,
+                stddev: 0.0,
+            };
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(ratatui::text::Line::from(heatmap_value_summary_span(
+                &region, true,
+            )))
+            .render(area, &mut buffer);
+            assert_text_color(
+                &buffer,
+                area,
+                text,
+                crate::configure::themed_color(|colors| colors.text.bool_value),
+            );
+            assert_eq!(
+                heatmap_value_summary_span(&region, false).content,
+                format!("value={value:.6}")
+            );
+            let strip = HeatmapRegionSelection {
+                width: 2,
+                ..region.clone()
+            };
+            assert_eq!(
+                heatmap_value_summary_span(&strip, true).content,
+                format!("value={value:.6}")
+            );
+            let region = HeatmapRegionSelection {
+                width: 2,
+                height: 2,
+                mean: 0.5,
+                ..region
+            };
+            assert_eq!(
+                heatmap_value_summary_span(&region, true).content,
+                "mean=0.500000 stddev=0.000000"
+            );
+        }
+        let unexpected = HeatmapRegionSelection {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            min: 2.0,
+            max: 2.0,
+            mean: 2.0,
+            stddev: 0.0,
+        };
+        assert_eq!(
+            heatmap_value_summary_span(&unexpected, true).content,
+            "value=2.000000"
+        );
     }
 }

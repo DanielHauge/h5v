@@ -16,7 +16,7 @@ The shell installer supports Linux, macOS, and POSIX-style Windows shells such a
 
 `h5v` is a Rust TUI for inspecting HDF5 files: browse the tree, preview charts, matrices, heatmaps, images, and compound schemas, edit attributes in write mode, and automate startup with scripts. CSV, TSV, XLSX, and Parquet files are imported into cached HDF5 snapshots so they use the same workflows.
 
-See [Parquet import](docs/src/parquet-import.md) for stored metadata, naming rules, and preview limits.
+See [Parquet import](https://danielhauge.github.io/h5v/book/parquet-import.html) for stored metadata, naming rules, and preview limits.
 
 <div class="oranda-hide">
 

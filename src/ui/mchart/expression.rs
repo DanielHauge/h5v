@@ -830,10 +830,8 @@ fn split_top_level_tuple(
                     return None;
                 }
             }
-            ExpressionToken::Comma if depth == 1 => {
-                if comma_index.replace(idx).is_some() {
-                    return None;
-                }
+            ExpressionToken::Comma if depth == 1 && comma_index.replace(idx).is_some() => {
+                return None;
             }
             _ => {}
         }

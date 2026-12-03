@@ -240,11 +240,10 @@ pub(super) fn handle_help_mouse_event(
                 .saturating_sub(scrollbar.viewport_lines);
             let row_offset = row.saturating_sub(scrollbar.area.y) as usize;
             let track_len = scrollbar.area.height.saturating_sub(1) as usize;
-            let target = if track_len == 0 {
-                0
-            } else {
-                row_offset.saturating_mul(max_scroll) / track_len
-            };
+            let target = row_offset
+                .saturating_mul(max_scroll)
+                .checked_div(track_len)
+                .unwrap_or(0);
             if state.help_set_scroll(target, max_scroll) {
                 return Ok(EventResult::Redraw);
             }
@@ -343,11 +342,10 @@ pub(super) fn handle_logs_mouse_event(
                 .saturating_sub(scrollbar.viewport_lines);
             let row_offset = row.saturating_sub(scrollbar.area.y) as usize;
             let track_len = scrollbar.area.height.saturating_sub(1) as usize;
-            let target = if track_len == 0 {
-                0
-            } else {
-                row_offset.saturating_mul(max_scroll) / track_len
-            };
+            let target = row_offset
+                .saturating_mul(max_scroll)
+                .checked_div(track_len)
+                .unwrap_or(0);
             if state.logs_set_scroll(target) {
                 return Ok(EventResult::Redraw);
             }
@@ -622,6 +620,203 @@ fn histogram_wheel_history_back(scroll_up: bool) -> bool {
     !scroll_up
 }
 
+fn handle_attributes_scroll(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+    up: bool,
+) -> Result<EventResult, AppError> {
+    let Some(attributes_hitbox) = state.ui_layout.attributes.as_ref() else {
+        return Ok(EventResult::Continue);
+    };
+    if !point_in_rect(attributes_hitbox.outer, column, row) {
+        return Ok(EventResult::Continue);
+    }
+
+    let tree_item = &state.treeview[state.tree_view_cursor];
+    let mut node = tree_item.node.borrow_mut();
+    let Some(current_index) = node.normalize_attribute_selection()? else {
+        return Ok(EventResult::Continue);
+    };
+    let selection = node.attributes_view_cursor.attribute_view_selection;
+    let direction = if up {
+        crate::ui::input::keymap::Direction::Up
+    } else {
+        crate::ui::input::keymap::Direction::Down
+    };
+    let destination = {
+        let attributes = node.read_attributes()?;
+        navigate_metadata_grid(
+            attributes,
+            attributes_hitbox.outer.width,
+            current_index,
+            selection,
+            direction,
+        )
+    };
+
+    state.focus = Focus::Attributes;
+    if let Some((new_index, new_selection)) = destination {
+        node.attributes_view_cursor.attribute_index = new_index;
+        node.attributes_view_cursor.attribute_view_selection = new_selection;
+        Ok(EventResult::Redraw)
+    } else {
+        Ok(EventResult::Continue)
+    }
+}
+
+fn handle_preview_chart_right_mouse_down(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() != ContentShowMode::Preview {
+        return Ok(EventResult::Continue);
+    }
+    state.focus = Focus::Content;
+    state
+        .chart_preview_state
+        .start_drag_at_position(column, row);
+    Ok(EventResult::Continue)
+}
+
+fn handle_preview_chart_right_mouse_drag(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() != ContentShowMode::Preview {
+        return Ok(EventResult::Continue);
+    }
+    if state.chart_preview_state.drag_state.is_none() {
+        return Ok(EventResult::Continue);
+    }
+    state.focus = Focus::Content;
+    if state.chart_preview_state.drag_to_position(column, row) {
+        Ok(EventResult::Redraw)
+    } else {
+        Ok(EventResult::Continue)
+    }
+}
+
+fn handle_preview_chart_right_mouse_up(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() != ContentShowMode::Preview {
+        return Ok(EventResult::Continue);
+    }
+    state.focus = Focus::Content;
+    let drag_state = match state.chart_preview_state.drag_state {
+        Some(drag_state) => drag_state,
+        None => {
+            if state
+                .chart_preview_state
+                .chart_contains_position(column, row)
+                && state.chart_preview_state.zoom_to_roi()
+            {
+                return Ok(EventResult::Redraw);
+            }
+            return Ok(EventResult::Continue);
+        }
+    };
+    if state
+        .chart_preview_state
+        .finish_drag_at_position(column, row)
+    {
+        Ok(EventResult::Redraw)
+    } else {
+        let click_without_drag = column == drag_state.anchor_column && row == drag_state.anchor_row;
+        state.chart_preview_state.end_drag();
+        if click_without_drag && state.chart_preview_state.zoom_to_roi() {
+            return Ok(EventResult::Redraw);
+        }
+        Ok(EventResult::Continue)
+    }
+}
+
+fn preview_chart_zoom_mode(modifiers: KeyModifiers) -> crate::ui::state::PreviewChartZoomMode {
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        crate::ui::state::PreviewChartZoomMode::XOnly
+    } else if modifiers.contains(KeyModifiers::SHIFT) {
+        crate::ui::state::PreviewChartZoomMode::YOnly
+    } else {
+        crate::ui::state::PreviewChartZoomMode::Uniform
+    }
+}
+
+fn handle_right_mouse_down(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() != ContentShowMode::Heatmap {
+        return Ok(EventResult::Continue);
+    }
+    let Some(matrix_cell) = state
+        .ui_layout
+        .matrix_cells
+        .iter()
+        .find(|cell| point_in_rect(cell.area, column, row))
+        .copied()
+    else {
+        return Ok(EventResult::Continue);
+    };
+    state.focus = Focus::Content;
+    if state.start_heatmap_drag(matrix_cell.row, matrix_cell.col) {
+        Ok(EventResult::Redraw)
+    } else {
+        Ok(EventResult::Continue)
+    }
+}
+
+fn handle_right_mouse_drag(
+    state: &mut AppState<'_>,
+    _column: u16,
+    _row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() == ContentShowMode::Heatmap
+        && state.heatmap_render.drag_state.is_some()
+    {
+        return Ok(EventResult::Continue);
+    }
+    Ok(EventResult::Continue)
+}
+
+fn handle_right_mouse_up(
+    state: &mut AppState<'_>,
+    column: u16,
+    row: u16,
+) -> Result<EventResult, AppError> {
+    if state.active_content_mode() != ContentShowMode::Heatmap {
+        return Ok(EventResult::Continue);
+    }
+    let Some(drag_state) = state.heatmap_render.drag_state else {
+        return Ok(EventResult::Continue);
+    };
+    let release_cell = state
+        .ui_layout
+        .matrix_cells
+        .iter()
+        .find(|cell| point_in_rect(cell.area, column, row))
+        .map(|cell| (cell.row, cell.col))
+        .unwrap_or((drag_state.anchor_row, drag_state.anchor_col));
+    state.focus = Focus::Content;
+    if release_cell == (drag_state.anchor_row, drag_state.anchor_col) {
+        state.end_heatmap_drag();
+        if state.heatmap_render.selected_cells.is_some() && state.zoom_heatmap(None, true) {
+            return Ok(EventResult::Redraw);
+        }
+        return Ok(EventResult::Continue);
+    }
+    if state.finish_heatmap_drag(release_cell.0, release_cell.1) {
+        Ok(EventResult::Redraw)
+    } else {
+        Ok(EventResult::Continue)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -884,202 +1079,5 @@ mod tests {
     fn histogram_wheel_directions_are_reversed_from_zoom() {
         assert!(!histogram_wheel_history_back(true));
         assert!(histogram_wheel_history_back(false));
-    }
-}
-
-fn handle_attributes_scroll(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-    up: bool,
-) -> Result<EventResult, AppError> {
-    let Some(attributes_hitbox) = state.ui_layout.attributes.as_ref() else {
-        return Ok(EventResult::Continue);
-    };
-    if !point_in_rect(attributes_hitbox.outer, column, row) {
-        return Ok(EventResult::Continue);
-    }
-
-    let tree_item = &state.treeview[state.tree_view_cursor];
-    let mut node = tree_item.node.borrow_mut();
-    let Some(current_index) = node.normalize_attribute_selection()? else {
-        return Ok(EventResult::Continue);
-    };
-    let selection = node.attributes_view_cursor.attribute_view_selection;
-    let direction = if up {
-        crate::ui::input::keymap::Direction::Up
-    } else {
-        crate::ui::input::keymap::Direction::Down
-    };
-    let destination = {
-        let attributes = node.read_attributes()?;
-        navigate_metadata_grid(
-            attributes,
-            attributes_hitbox.outer.width,
-            current_index,
-            selection,
-            direction,
-        )
-    };
-
-    state.focus = Focus::Attributes;
-    if let Some((new_index, new_selection)) = destination {
-        node.attributes_view_cursor.attribute_index = new_index;
-        node.attributes_view_cursor.attribute_view_selection = new_selection;
-        Ok(EventResult::Redraw)
-    } else {
-        Ok(EventResult::Continue)
-    }
-}
-
-fn handle_preview_chart_right_mouse_down(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() != ContentShowMode::Preview {
-        return Ok(EventResult::Continue);
-    }
-    state.focus = Focus::Content;
-    state
-        .chart_preview_state
-        .start_drag_at_position(column, row);
-    Ok(EventResult::Continue)
-}
-
-fn handle_preview_chart_right_mouse_drag(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() != ContentShowMode::Preview {
-        return Ok(EventResult::Continue);
-    }
-    if state.chart_preview_state.drag_state.is_none() {
-        return Ok(EventResult::Continue);
-    }
-    state.focus = Focus::Content;
-    if state.chart_preview_state.drag_to_position(column, row) {
-        Ok(EventResult::Redraw)
-    } else {
-        Ok(EventResult::Continue)
-    }
-}
-
-fn handle_preview_chart_right_mouse_up(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() != ContentShowMode::Preview {
-        return Ok(EventResult::Continue);
-    }
-    state.focus = Focus::Content;
-    let drag_state = match state.chart_preview_state.drag_state {
-        Some(drag_state) => drag_state,
-        None => {
-            if state
-                .chart_preview_state
-                .chart_contains_position(column, row)
-                && state.chart_preview_state.zoom_to_roi()
-            {
-                return Ok(EventResult::Redraw);
-            }
-            return Ok(EventResult::Continue);
-        }
-    };
-    if state
-        .chart_preview_state
-        .finish_drag_at_position(column, row)
-    {
-        Ok(EventResult::Redraw)
-    } else {
-        let click_without_drag = column == drag_state.anchor_column && row == drag_state.anchor_row;
-        state.chart_preview_state.end_drag();
-        if click_without_drag && state.chart_preview_state.zoom_to_roi() {
-            return Ok(EventResult::Redraw);
-        }
-        Ok(EventResult::Continue)
-    }
-}
-
-fn preview_chart_zoom_mode(modifiers: KeyModifiers) -> crate::ui::state::PreviewChartZoomMode {
-    if modifiers.contains(KeyModifiers::CONTROL) {
-        crate::ui::state::PreviewChartZoomMode::XOnly
-    } else if modifiers.contains(KeyModifiers::SHIFT) {
-        crate::ui::state::PreviewChartZoomMode::YOnly
-    } else {
-        crate::ui::state::PreviewChartZoomMode::Uniform
-    }
-}
-
-fn handle_right_mouse_down(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() != ContentShowMode::Heatmap {
-        return Ok(EventResult::Continue);
-    }
-    let Some(matrix_cell) = state
-        .ui_layout
-        .matrix_cells
-        .iter()
-        .find(|cell| point_in_rect(cell.area, column, row))
-        .copied()
-    else {
-        return Ok(EventResult::Continue);
-    };
-    state.focus = Focus::Content;
-    if state.start_heatmap_drag(matrix_cell.row, matrix_cell.col) {
-        Ok(EventResult::Redraw)
-    } else {
-        Ok(EventResult::Continue)
-    }
-}
-
-fn handle_right_mouse_drag(
-    state: &mut AppState<'_>,
-    _column: u16,
-    _row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() == ContentShowMode::Heatmap
-        && state.heatmap_render.drag_state.is_some()
-    {
-        return Ok(EventResult::Continue);
-    }
-    Ok(EventResult::Continue)
-}
-
-fn handle_right_mouse_up(
-    state: &mut AppState<'_>,
-    column: u16,
-    row: u16,
-) -> Result<EventResult, AppError> {
-    if state.active_content_mode() != ContentShowMode::Heatmap {
-        return Ok(EventResult::Continue);
-    }
-    let Some(drag_state) = state.heatmap_render.drag_state else {
-        return Ok(EventResult::Continue);
-    };
-    let release_cell = state
-        .ui_layout
-        .matrix_cells
-        .iter()
-        .find(|cell| point_in_rect(cell.area, column, row))
-        .map(|cell| (cell.row, cell.col))
-        .unwrap_or((drag_state.anchor_row, drag_state.anchor_col));
-    state.focus = Focus::Content;
-    if release_cell == (drag_state.anchor_row, drag_state.anchor_col) {
-        state.end_heatmap_drag();
-        if state.heatmap_render.selected_cells.is_some() && state.zoom_heatmap(None, true) {
-            return Ok(EventResult::Redraw);
-        }
-        return Ok(EventResult::Continue);
-    }
-    if state.finish_heatmap_drag(release_cell.0, release_cell.1) {
-        Ok(EventResult::Redraw)
-    } else {
-        Ok(EventResult::Continue)
     }
 }

@@ -289,11 +289,12 @@ pub(super) fn render_varlen_attr_values(
     let file = attr.file()?;
     let mut bytes = read_attr_memory_bytes(attr).map_err(|error| Error::from(error.to_string()))?;
     let result = (|| {
-        let chunks = bytes.chunks_exact(std::mem::size_of::<RawVarLen>());
-        if !chunks.remainder().is_empty() {
+        let (chunks, remainder) = bytes.as_chunks::<{ std::mem::size_of::<RawVarLen>() }>();
+        if !remainder.is_empty() {
             return Err(Error::from("Invalid varlen attribute payload length"));
         }
         let entries = chunks
+            .iter()
             .map(|chunk| {
                 let mut raw = [0_u8; std::mem::size_of::<RawVarLen>()];
                 raw.copy_from_slice(chunk);

@@ -1,750 +1,293 @@
-name: Deployment
-
-permissions:
-  contents: write
-  packages: write
-  actions: write
+name: Prepare release
 
 on:
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Run side-effecting release steps (tags, uploads,
-          registry/package-manager publication)"
-        type: boolean
+      version:
+        description: Stable release version (X.Y.Z, no v prefix)
+        type: string
         required: true
-        default: true
+
+permissions:
+  contents: read
 
 concurrency:
-  group: deployment-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: prepare-candidate-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: true
+
+env:
+  H5V_RELEASE_VERSION: ${{ inputs.version }}
 
 jobs:
-  build-test:
-    name: Build and verify
-    runs-on: ubuntu-22.04
+  source:
+    name: Capture and freeze candidate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      source_sha: ${{ steps.identity.outputs.source_sha }}
+      version: ${{ steps.identity.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          fetch-tags: true
-
-      - name: Install dependencies
+          persist-credentials: false
+      - name: Export exact commit and freeze versioned gitless source
+        id: identity
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          VERSION: ${{ inputs.version }}
         run: |
-          sudo apt-get update || true
+          python3 -B scripts/prepare_release.py export \
+            --repo "$GITHUB_WORKSPACE" --source-sha "$SOURCE_SHA" \
+            --version "$VERSION" --source-dir "$RUNNER_TEMP/source" \
+            --output-dir "$RUNNER_TEMP/frozen"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepare-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frozen/*
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: Candidate / ${{ matrix.check }}
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        check: [fmt, check, test, clippy, package]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.source.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepare-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frozen
+      - name: Extract frozen source outside checkout
+        run: |
+          python3 -B scripts/prepare_release.py unpack \
+            --archive "$RUNNER_TEMP/frozen/release-source.tar.gz" \
+            --destination "$RUNNER_TEMP/source"
+      - name: Install native dependencies
+        if: matrix.check != 'fmt'
+        run: |
+          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake build-essential pkg-config libfontconfig1-dev libfreetype6-dev libexpat1-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
+      - name: Install pinned Rust
+        run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-
-      - name: Check workspace
-        run: cargo check --workspace --locked
-
-      - name: Package crates
+      - name: Run captured source-local checks
+        env:
+          CHECK: ${{ matrix.check }}
         run: |
-          cargo package --allow-dirty --no-verify -p h5v-macros
-          cargo package --allow-dirty --no-verify -p h5v
-
-      - name: Verify packaged-source cargo install
-        shell: bash
-        run: |
-          python <<'PY'
-          import os
-          import pathlib
-          import subprocess
-          import tarfile
-          import tempfile
-
-          package_dir = pathlib.Path("target/package")
-          work_dir = pathlib.Path(
-              tempfile.mkdtemp(
-                  prefix="h5v-packaged-install-",
-                  dir=os.environ.get("RUNNER_TEMP"),
-              )
-          )
-          install_root = work_dir / "install-root"
-
-          def unpack(crate_name: str) -> pathlib.Path:
-              prefix = f"{crate_name}-"
-              matches = sorted(
-                  path
-                  for path in package_dir.glob(f"{crate_name}-*.crate")
-                  if path.name.startswith(prefix)
-                  and path.name[len(prefix) : len(prefix) + 1].isdigit()
-              )
-              if len(matches) != 1:
-                  raise RuntimeError(
-                      f"Expected exactly one packaged crate for {crate_name}, found {len(matches)}"
-                  )
-              crate_path = matches[0]
-              with tarfile.open(crate_path) as archive:
-                  archive.extractall(work_dir)
-
-              unpacked_dir = work_dir / crate_path.stem
-              if not unpacked_dir.is_dir():
-                  raise FileNotFoundError(f"Expected unpacked crate at {unpacked_dir}")
-              return unpacked_dir
-
-          macros_dir = unpack("h5v-macros")
-          h5v_dir = unpack("h5v")
-
-          cargo_config_dir = work_dir / ".cargo"
-          cargo_config_dir.mkdir()
-          cargo_config_dir.joinpath("config.toml").write_text(
-              "[patch.crates-io]\n"
-              f'h5v-macros = {{ path = "{macros_dir.as_posix()}" }}\n',
-              encoding="utf-8",
-          )
-
-          subprocess.run(
-              [
-                  "cargo",
-                  "install",
-                  "--locked",
-                  "--path",
-                  str(h5v_dir),
-                  "--root",
-                  str(install_root),
-              ],
-              check=True,
-              cwd=work_dir,
-          )
-
-          binary_path = install_root / "bin" / "h5v"
-          if not binary_path.is_file():
-              raise FileNotFoundError(f"Expected installed binary at {binary_path}")
-
-          subprocess.run([str(binary_path), "--help"], check=True, cwd=work_dir)
-          PY
-
-  generate-changelog:
-    name: Generate changelog and tag
-    needs: build-test
-    runs-on: ubuntu-latest
-    outputs:
-      release_body: ${{ steps.git-cliff.outputs.content }}
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Generate a changelog
-        uses: orhun/git-cliff-action@07dda386992489f0a6151dee53f3a137713644de
-        id: git-cliff
-        with:
-          # Only generate a changelog for the latest release, and bump the version in Cargo.toml
-          args: -vv --bump --unreleased
-
-      - name: Extract version
-        id: version
-        shell: bash
-        run: |
-          version=$(echo "${{ steps.git-cliff.outputs.content }}" | grep -m1 -oP '(?<=## \[)[^]]+')
-          if [ -z "$version" ]; then
-            echo "Failed to extract version from changelog"
-            exit 1
+          if [ "$CHECK" = package ]; then
+            python3 -B scripts/check_packaged_source.py --root "$RUNNER_TEMP/source" \
+              --output-packages "$RUNNER_TEMP/verified-crates"
+          else
+            bash "$RUNNER_TEMP/source/scripts/check.sh" "$CHECK"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Create and push tag
-        if: ${{ inputs.publish }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          tag="v${{ steps.version.outputs.version }}"
-
-          git tag "$tag"
-          git push origin "$tag"
-
-  publish-binaries:
-    name: Publish binaries
-    needs: generate-changelog
-    runs-on: ${{ matrix.build.OS }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        build:
-          - NAME: linux-x64-glibc
-            OS: ubuntu-22.04
-            TARGET: x86_64-unknown-linux-gnu
-            BIN: h5v
-            ARCHIVE_FORMAT: tar.gz
-          - NAME: windows-x64-msvc
-            OS: windows-latest
-            TARGET: x86_64-pc-windows-msvc
-            BIN: h5v.exe
-            ARCHIVE_FORMAT: zip
-          - NAME: macos-arm64
-            OS: macos-15
-            TARGET: aarch64-apple-darwin
-            BIN: h5v
-            ARCHIVE_FORMAT: tar.gz
-
-    env:
-      RELEASE_VERSION: ${{ needs.generate-changelog.outputs.version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/upload-artifact@v4
+        if: matrix.check == 'package'
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          name: prepare-crates-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-crates/*.crate
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Install dependencies
+  installers:
+    needs: source
+    uses: ./.github/workflows/installers.yml
+
+  site:
+    # Structural validation uses captured main/docs and existing public releases.
+    # A candidate's public release links can only be checked after promotion.
+    needs: source
+    uses: ./.github/workflows/web.yml
+
+  binaries:
+    name: Candidate / ${{ matrix.target }}
+    needs: source
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: h5v
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: h5v.exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: h5v
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN_NAME: ${{ matrix.binary }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.source.outputs.source_sha }}
+          persist-credentials: false
+      # Python >=3.12 is needed for safe tar extraction and tomllib on all runners.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepare-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frozen
+      - name: Extract frozen source
+        shell: bash
+        run: |
+          python scripts/prepare_release.py unpack \
+            --archive "$RUNNER_TEMP/frozen/release-source.tar.gz" \
+            --destination "$RUNNER_TEMP/source"
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake build-essential pkg-config dpkg-dev libfontconfig1-dev libfreetype6-dev libexpat1-dev
-
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: brew install cmake pkg-config
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.build.TARGET }}
-
+      - name: Install pinned Rust and target
+        shell: bash
+        run: rustup toolchain install 1.99.0 --profile minimal --target "$TARGET"
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-
-      - name: Install cargo-wix
+      - name: Build frozen candidate
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/source"
+          cargo +1.99.0 build --release --locked --target "$TARGET"
+      - name: Verify Linux GLIBC baseline
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/prepare_release.py glibc \
+            --binary "$RUNNER_TEMP/source/target/$TARGET/release/$BIN_NAME"
+      - name: Archive, extract and smoke binary
+        shell: bash
+        run: |
+          python scripts/prepare_release.py binary \
+            --binary "$RUNNER_TEMP/source/target/$TARGET/release/$BIN_NAME" \
+            --notices "$RUNNER_TEMP/source/THIRD_PARTY_NOTICES" \
+            --target "$TARGET" --version "$H5V_RELEASE_VERSION" \
+            --output-dir "$RUNNER_TEMP/assets"
+      - name: Install pinned cargo-wix
         if: runner.os == 'Windows'
-        run: cargo install --locked cargo-wix
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.build.TARGET }}
-
-      - name: Verify Linux glibc baseline
+        shell: bash
+        run: cargo +1.99.0 install --locked cargo-wix --version 0.3.9
+      - name: Build Windows MSI
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/source"
+          cargo +1.99.0 wix --package h5v --no-build --target "$TARGET" \
+            --target-bin-dir "target/$TARGET/release" \
+            --install-version "$H5V_RELEASE_VERSION" \
+            --output "$RUNNER_TEMP/assets/h5v-$TARGET-v$H5V_RELEASE_VERSION.msi"
+      - name: Extract MSI and smoke its executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP/assets/h5v-$env:TARGET-v$env:H5V_RELEASE_VERSION.msi"
+          $root = "$env:RUNNER_TEMP/msi-extracted"
+          $process = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$root`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI extraction failed: $($process.ExitCode)" }
+          $bins = @(Get-ChildItem $root -Recurse -Filter h5v.exe)
+          if ($bins.Count -ne 1) { throw "Expected one MSI executable" }
+          & $bins[0].FullName --help
+          if ($LASTEXITCODE -ne 0) { throw "MSI executable help failed" }
+          $version = & $bins[0].FullName --version
+          if ($LASTEXITCODE -ne 0 -or ($version.Trim() -split '\s+')[-1] -ne $env:H5V_RELEASE_VERSION) { throw "MSI version mismatch" }
+          python scripts/prepare_release.py checksum $msi
+          if ($LASTEXITCODE -ne 0) { throw "MSI checksum failed" }
+      - name: Build and smoke Debian package
         if: runner.os == 'Linux'
         shell: bash
-        env:
-          TARGET: ${{ matrix.build.TARGET }}
-          BIN_NAME: ${{ matrix.build.BIN }}
-          MAX_GLIBC: "2.35"
         run: |
-          python <<'PY'
-          import os
-          import pathlib
-          import re
-          import subprocess
-          import sys
-
-          binary_path = pathlib.Path("target") / os.environ["TARGET"] / "release" / os.environ["BIN_NAME"]
-          output = subprocess.run(
-              ["objdump", "-T", str(binary_path)],
-              check=True,
-              capture_output=True,
-              text=True,
-          ).stdout
-          versions = sorted({
-              tuple(int(part) for part in match.groups())
-              for match in re.finditer(r"GLIBC_(\d+)\.(\d+)", output)
-          })
-          if not versions:
-              print(f"No GLIBC symbol versions found in {binary_path}")
-              sys.exit(1)
-
-          max_allowed = tuple(int(part) for part in os.environ["MAX_GLIBC"].split("."))
-          highest = versions[-1]
-          highest_text = ".".join(str(part) for part in highest)
-          if highest > max_allowed:
-              allowed_text = ".".join(str(part) for part in max_allowed)
-              print(
-                  f"{binary_path} requires GLIBC_{highest_text}, which exceeds the allowed baseline "
-                  f"GLIBC_{allowed_text}"
-              )
-              sys.exit(1)
-
-          print(f"{binary_path} maximum GLIBC requirement: GLIBC_{highest_text}")
-          PY
-
-      - name: Build Windows installer
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.build.TARGET }}
-        run: |
-          cargo wix \
-            --package h5v \
-            --no-build \
-            --target "$TARGET" \
-            --target-bin-dir "target/$TARGET/release" \
-            --install-version "${RELEASE_VERSION}" \
-            --output "h5v-${TARGET}-v${RELEASE_VERSION}.msi"
-
-          python <<'PY'
-          import hashlib
-          import os
-          import pathlib
-
-          release_version = os.environ["RELEASE_VERSION"]
-          target = os.environ["TARGET"]
-          msi_path = pathlib.Path(f"h5v-{target}-v{release_version}.msi")
-          if not msi_path.is_file():
-              raise FileNotFoundError(
-                  f"Expected MSI at {msi_path}, but cargo wix did not create it"
-              )
-
-          digest = hashlib.sha256(msi_path.read_bytes()).hexdigest()
-          pathlib.Path(f"{msi_path.name}.sha256").write_text(
-              f"{digest}  {msi_path.name}\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Build Debian package
-        if: matrix.build.TARGET == 'x86_64-unknown-linux-gnu'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.build.TARGET }}
-        run: |
-          package_version="${RELEASE_VERSION#v}"
-          package_root="debian-package"
-          package_file="h5v_${package_version}_amd64.deb"
+          package_root="$RUNNER_TEMP/debian-package"
+          package_file="$RUNNER_TEMP/assets/h5v_${H5V_RELEASE_VERSION}_amd64.deb"
           dependency_root="$(mktemp -d)"
-          trap 'rm -rf "$dependency_root"' EXIT
-
-          install -d \
-            "$package_root/DEBIAN" \
-            "$package_root/usr/bin" \
-            "$package_root/usr/share/doc/h5v"
-          install -m 755 "target/$TARGET/release/h5v" "$package_root/usr/bin/h5v"
-          install -m 644 LICENSE "$package_root/usr/share/doc/h5v/copyright"
-
+          install -d "$package_root/DEBIAN" "$package_root/usr/bin" "$package_root/usr/share/doc/h5v"
+          install -m 755 "$RUNNER_TEMP/source/target/$TARGET/release/h5v" "$package_root/usr/bin/h5v"
+          install -m 644 "$RUNNER_TEMP/source/LICENSE" "$package_root/usr/share/doc/h5v/copyright"
+          install -m 644 "$RUNNER_TEMP/source/THIRD_PARTY_NOTICES" "$package_root/usr/share/doc/h5v/THIRD_PARTY_NOTICES"
           install -d "$dependency_root/debian"
-          cat >"$dependency_root/debian/control" <<'EOF'
-          Source: h5v
-          Section: utils
-          Priority: optional
-          Maintainer: Daniel Hauge <animcuil@gmail.com>
-          Standards-Version: 4.7.0
-
-          Package: h5v
-          Architecture: amd64
-          Description: Terminal HDF5 viewer with matrix/chart/image previews
-          EOF
-
-          depends="$(
-            cd "$dependency_root"
-            dpkg-shlibdeps -O -e "$GITHUB_WORKSPACE/$package_root/usr/bin/h5v" |
-              sed -n 's/^shlibs:Depends=//p'
-          )"
-          if [ -z "$depends" ]; then
-            echo "Could not determine Debian runtime dependencies" >&2
-            exit 1
-          fi
-
-          cat >"$package_root/DEBIAN/control" <<EOF
-          Package: h5v
-          Version: $package_version
-          Section: utils
-          Priority: optional
-          Architecture: amd64
-          Depends: $depends
-          Maintainer: Daniel Hauge <animcuil@gmail.com>
-          Homepage: https://github.com/${{ github.repository }}
-          Description: Terminal HDF5 viewer with matrix/chart/image previews
-          EOF
-
+          printf '%s\n' 'Source: h5v' 'Section: utils' 'Priority: optional' \
+            'Maintainer: Daniel Hauge <animcuil@gmail.com>' 'Standards-Version: 4.7.0' \
+            '' 'Package: h5v' 'Architecture: amd64' 'Description: Terminal HDF5 viewer' \
+            > "$dependency_root/debian/control"
+          depends="$(cd "$dependency_root" && dpkg-shlibdeps -O -e "$package_root/usr/bin/h5v" | sed -n 's/^shlibs:Depends=//p')"
+          test -n "$depends"
+          printf '%s\n' 'Package: h5v' "Version: $H5V_RELEASE_VERSION" 'Section: utils' \
+            'Priority: optional' 'Architecture: amd64' "Depends: $depends" \
+            'Maintainer: Daniel Hauge <animcuil@gmail.com>' \
+            "Homepage: https://github.com/$GITHUB_REPOSITORY" \
+            'Description: Terminal HDF5 viewer with matrix/chart/image previews' > "$package_root/DEBIAN/control"
           dpkg-deb --root-owner-group --build "$package_root" "$package_file"
-          sha256sum "$package_file" >"$package_file.sha256"
-          dpkg-deb --info "$package_file"
-          test "$(dpkg-deb --field "$package_file" Package)" = "h5v"
-          test "$(dpkg-deb --field "$package_file" Architecture)" = "amd64"
-          dpkg-deb --contents "$package_file"
-          dpkg-deb --contents "$package_file" | grep -F " ./usr/bin/h5v"
-
-      - name: Prepare release assets
-        shell: bash
-        env:
-          TARGET: ${{ matrix.build.TARGET }}
-          BIN_NAME: ${{ matrix.build.BIN }}
-          ARCHIVE_FORMAT: ${{ matrix.build.ARCHIVE_FORMAT }}
-        run: |
-          python <<'PY'
-          import hashlib
-          import os
-          import pathlib
-          import shutil
-          import tarfile
-          import zipfile
-
-          release_version = os.environ["RELEASE_VERSION"]
-          target = os.environ["TARGET"]
-          bin_name = os.environ["BIN_NAME"]
-          archive_format = os.environ["ARCHIVE_FORMAT"]
-
-          archive_stem = f"h5v-{target}-v{release_version}"
-          root_dir = pathlib.Path(archive_stem)
-          root_dir.mkdir(exist_ok=True)
-
-          binary_path = pathlib.Path("target") / target / "release" / bin_name
-          shutil.copy2(binary_path, root_dir / bin_name)
-          shutil.copy2("THIRD_PARTY_NOTICES", root_dir / "THIRD_PARTY_NOTICES")
-
-          if archive_format == "tar.gz":
-              archive_path = pathlib.Path(f"{archive_stem}.tar.gz")
-              with tarfile.open(archive_path, "w:gz") as tar:
-                  tar.add(root_dir, arcname=root_dir.name)
-          elif archive_format == "zip":
-              archive_path = pathlib.Path(f"{archive_stem}.zip")
-              with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                  for path in root_dir.rglob("*"):
-                      archive.write(path, arcname=path.relative_to(root_dir.parent))
-          else:
-              raise RuntimeError(f"Unsupported archive format: {archive_format}")
-
-          digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-          pathlib.Path(f"{archive_path.name}.sha256").write_text(
-              f"{digest}  {archive_path.name}\n",
-              encoding="utf-8",
-          )
-          shutil.rmtree(root_dir)
-          PY
-
-      - name: Upload packaged artifacts
-        uses: actions/upload-artifact@v4
+          test "$(dpkg-deb --field "$package_file" Package)" = h5v
+          test "$(dpkg-deb --field "$package_file" Version)" = "$H5V_RELEASE_VERSION"
+          test "$(dpkg-deb --field "$package_file" Architecture)" = amd64
+          dpkg-deb --extract "$package_file" "$RUNNER_TEMP/deb-extracted"
+          "$RUNNER_TEMP/deb-extracted/usr/bin/h5v" --help
+          test "$("$RUNNER_TEMP/deb-extracted/usr/bin/h5v" --version)" = "h5v $H5V_RELEASE_VERSION"
+          test -s "$RUNNER_TEMP/deb-extracted/usr/share/doc/h5v/THIRD_PARTY_NOTICES"
+          python scripts/prepare_release.py checksum "$package_file"
+      - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.build.TARGET }}
-          path: |
-            h5v-${{ matrix.build.TARGET }}-v${{ env.RELEASE_VERSION }}*
-            h5v_*_amd64.deb*
+          name: prepare-binary-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/assets/*
           if-no-files-found: error
+          retention-days: 7
 
-  publish-release-assets:
-    name: Publish release assets
-    needs:
-      - generate-changelog
-      - publish-binaries
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ needs.generate-changelog.outputs.version }}
+  candidate:
+    name: Assemble complete immutable candidate
+    needs: [source, checks, installers, site, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.identity.outputs.artifact }}
     steps:
-      - name: Download packaged artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          pattern: release-*
+          ref: ${{ needs.source.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: prepare-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/intermediates
           merge-multiple: true
-          path: release-assets
-
-      - name: Publish release assets to GitHub
-        uses: svenstaro/upload-release-action@v2
-        if: ${{ inputs.publish }}
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: release-assets/**
-          file_glob: true
-          overwrite: false
-          tag: v${{ env.RELEASE_VERSION }}
-          release_name: Release v${{ env.RELEASE_VERSION }}
-          body: ${{ needs.generate-changelog.outputs.release_body }}
-
-  package-manager-assets:
-    name: Generate package manager assets
-    needs:
-      - generate-changelog
-      - publish-binaries
-      - publish-release-assets
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ needs.generate-changelog.outputs.version }}
-      REPOSITORY: ${{ github.repository }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Download packaged artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: release-assets
-
-      - name: Generate Homebrew and WinGet assets
+      - name: Assemble and validate manifest
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
-          python scripts/generate_package_manager_assets.py \
-            --version "${RELEASE_VERSION}" \
-            --repo "${REPOSITORY}" \
-            --asset-dir release-assets \
-            --output-dir package-manager-assets
-
-      - name: Upload package manager artifacts
-        uses: actions/upload-artifact@v4
+          python3 -B scripts/prepare_release.py assemble \
+            --input-dir "$RUNNER_TEMP/intermediates" --output-dir "$RUNNER_TEMP/candidate" \
+            --repository "$GITHUB_REPOSITORY" --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+      - id: identity
+        run: echo "artifact=release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
         with:
-          name: package-manager-assets
-          path: package-manager-assets/**
+          name: ${{ steps.identity.outputs.artifact }}
+          path: ${{ runner.temp }}/candidate/*
           if-no-files-found: error
-
-      - name: Publish package manager assets to GitHub
-        uses: svenstaro/upload-release-action@v2
-        if: ${{ inputs.publish }}
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: package-manager-assets/**
-          file_glob: true
-          overwrite: true
-          tag: v${{ env.RELEASE_VERSION }}
-          release_name: Release v${{ env.RELEASE_VERSION }}
-
-  publish-package-manager-manifests:
-    name: Publish package manager manifests
-    needs:
-      - generate-changelog
-      - package-manager-assets
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ needs.generate-changelog.outputs.version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Download package manager artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: package-manager-assets
-          path: package-manager-assets
-
-      - name: Update Homebrew formula and Scoop manifest
-        run: |
-          mkdir -p Formula
-          cp package-manager-assets/homebrew/h5v.rb Formula/h5v.rb
-          mkdir -p bucket
-          cp package-manager-assets/scoop/h5v.json bucket/h5v.json
-
-      - name: Commit package manager manifest updates
-        if: ${{ inputs.publish }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          branch="${{ github.ref_name }}"
-          git fetch origin "$branch"
-          git add Formula/h5v.rb
-          git add bucket/h5v.json
-          if git diff --cached --quiet; then
-            echo "Package manager manifests unchanged"
-            exit 0
-          fi
-          git commit -m "chore: update package manager manifests for v${RELEASE_VERSION}"
-          git pull --rebase origin "$branch"
-          git push origin HEAD:"$branch"
-
-  deploy-site:
-    name: Build and deploy site
-    needs:
-      - generate-changelog
-      - publish-binaries
-      - package-manager-assets
-      - publish-package-manager-manifests
-    if: ${{ inputs.publish }}
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Generate latest changelog for site
-        uses: orhun/git-cliff-action@07dda386992489f0a6151dee53f3a137713644de
-        env:
-          OUTPUT: CHANGELOG.md
-          GITHUB_REPO: ${{ github.repository }}
-
-      - name: Install and run oranda
-        run: |
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/latest/download/oranda-installer.sh | sh
-          oranda build
-          touch public/.nojekyll
-
-      - name: Prepare HTML for link checking
-        run: |
-          mkdir -p /tmp/public/
-          cp -R public /tmp/public/h5v
-
-      - name: Check HTML for broken internal links
-        uses: untitaker/hyperlink@0.1.29
-        with:
-          args: /tmp/public/
-
-      - name: Deploy to GitHub Pages
-        uses: JamesIves/github-pages-deploy-action@v4.4.1
-        with:
-          branch: gh-pages
-          folder: public
-          token: ${{ secrets.GITHUB_TOKEN }}
-          single-commit: true
-
-  publish-aur:
-    name: Publish AUR package
-    needs:
-      - package-manager-assets
-    if: ${{ inputs.publish }}
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download package manager artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: package-manager-assets
-          path: package-manager-assets
-
-      - name: Generate .SRCINFO
-        run: |
-          docker run --rm \
-            -v "${PWD}/package-manager-assets/aur:/work" \
-            -w /work \
-            archlinux:base-devel \
-            bash -lc 'useradd -m builder && chown -R builder:builder /work && su builder -c "bash -lc '\''cd /work && makepkg --printsrcinfo > .SRCINFO'\''"'
-
-      - name: Configure AUR SSH
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
-          chmod 600 ~/.ssh/aur
-          cat >> ~/.ssh/config <<'EOF'
-          Host aur.archlinux.org
-            IdentityFile ~/.ssh/aur
-            IdentitiesOnly yes
-            StrictHostKeyChecking accept-new
-          EOF
-
-      - name: Push PKGBUILD to AUR
-        run: |
-          git clone ssh://aur@aur.archlinux.org/h5v-bin.git aur-repo
-          cp package-manager-assets/aur/PKGBUILD aur-repo/PKGBUILD
-          cp package-manager-assets/aur/.SRCINFO aur-repo/.SRCINFO
-          cd aur-repo
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add PKGBUILD .SRCINFO
-          if git diff --cached --quiet; then
-            echo "AUR package unchanged"
-            exit 0
-          fi
-          git commit -m "Update h5v-bin package"
-          git push origin HEAD
-
-  publish-crates-io:
-    name: Publish crates.io
-    needs:
-      - generate-changelog
-      - publish-release-assets
-      - publish-package-manager-manifests
-      - deploy-site
-      - publish-aur
-    if: ${{ inputs.publish }}
-    runs-on: ubuntu-latest
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake build-essential pkg-config libfontconfig1-dev libfreetype6-dev libexpat1-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Publish to crates.io
-        run: |
-          version="${{ needs.generate-changelog.outputs.version }}"
-          crates_io_user_agent="h5v-release-workflow/${version} (https://github.com/${GITHUB_REPOSITORY})"
-
-          crate_release_exists() {
-            local crate="$1"
-            local version="$2"
-            local url="https://crates.io/api/v1/crates/${crate}/${version}"
-
-            curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
-              --user-agent "$crates_io_user_agent" \
-              "$url" >/dev/null
-          }
-
-          publish_with_retries() {
-            local crate="$1"
-            local retries="$2"
-            local delay="$3"
-
-            if crate_release_exists "$crate" "$version"; then
-              echo "$crate v$version is already on crates.io."
-              return 0
-            fi
-
-            for ((attempt = 1; attempt <= retries; attempt++)); do
-              if cargo publish -p "$crate" --allow-dirty; then
-                return 0
-              fi
-
-              if crate_release_exists "$crate" "$version"; then
-                echo "$crate v$version appeared on crates.io after cargo publish returned an error."
-                return 0
-              fi
-
-              if (( attempt == retries )); then
-                echo "Publishing $crate failed after $retries attempts." >&2
-                return 1
-              fi
-
-              echo "Publishing $crate failed, retrying in ${delay}s..."
-              sleep "$delay"
-            done
-          }
-
-          wait_for_crate_release() {
-            local crate="$1"
-            local version="$2"
-            local retries="$3"
-            local delay="$4"
-
-            for ((attempt = 1; attempt <= retries; attempt++)); do
-              if crate_release_exists "$crate" "$version"; then
-                return 0
-              fi
-
-              if (( attempt == retries )); then
-                echo "Timed out waiting for $crate v$version to appear on crates.io." >&2
-                return 1
-              fi
-
-              echo "Waiting for $crate v$version to appear on crates.io (${attempt}/${retries})..."
-              sleep "$delay"
-            done
-          }
-
-          sed -i -E "s|^version = \".*\"$|version = \"$version\"|" Cargo.toml
-          sed -i -E "s|^macros = \\{ package = \"h5v-macros\", version = \".*\", path = \"\\./macros\" \\}$|macros = { package = \"h5v-macros\", version = \"$version\", path = \"./macros\" }|" Cargo.toml
-          sed -i -E "s|^version = \".*\"$|version = \"$version\"|" macros/Cargo.toml
-
-          publish_with_retries h5v-macros 5 10
-          wait_for_crate_release h5v-macros "$version" 20 15
-          publish_with_retries h5v 10 15
+          retention-days: 30

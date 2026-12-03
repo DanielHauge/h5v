@@ -84,14 +84,16 @@ impl ChartPreviwState {
         } else {
             self.y_axis_scale
         };
-        self.axis_scale_is_available_for_renderer(x_axis, scale, supports_symlog)
-            .then_some(scale)
-            .unwrap_or(ChartAxisScale::Linear)
+        if self.axis_scale_is_available_for_renderer(x_axis, scale, supports_symlog) {
+            scale
+        } else {
+            ChartAxisScale::Linear
+        }
     }
 
     pub fn toggle_axis_scale(&mut self, x_axis: bool) -> bool {
         let current = self.effective_axis_scale(x_axis);
-        let next = [
+        let Some(next) = [
             ChartAxisScale::Linear,
             ChartAxisScale::Logarithmic,
             ChartAxisScale::SymLog,
@@ -100,8 +102,9 @@ impl ChartPreviwState {
         .cycle()
         .skip_while(|scale| *scale != current)
         .skip(1)
-        .find(|scale| self.axis_scale_is_available(x_axis, *scale))
-        .expect("linear scale is always available");
+        .find(|scale| self.axis_scale_is_available(x_axis, *scale)) else {
+            unreachable!("linear scale is always available in the scale cycle");
+        };
         if x_axis {
             self.set_x_axis_scale(next)
         } else {

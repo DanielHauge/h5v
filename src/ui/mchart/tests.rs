@@ -1043,7 +1043,7 @@ fn awkward_hdf5_paths_load_and_evaluate_end_to_end() {
             .write(&values)
             .expect("write");
     }
-    let mut state = make_state();
+    let state = make_state();
 
     // Capturing by path used to fail at the re-parse inside dataset_reference_item.
     let captured = state

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Reusable workflows inherit the caller's name. Keep this namespace distinct
+  # from preparation/promotion concurrency groups so validation cannot cancel them.
+  group: ci-checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust / ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fmt, check, test, clippy, package]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install native build dependencies
+        if: matrix.check != 'fmt'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake build-essential pkg-config libfontconfig1-dev libfreetype6-dev libexpat1-dev
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          shared-key: validation
+      - name: Run shared check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: bash scripts/check.sh "$CHECK"
+
+  installers:
+    name: Installers
+    uses: ./.github/workflows/installers.yml
+
+  site:
+    name: Site
+    uses: ./.github/workflows/web.yml

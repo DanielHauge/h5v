@@ -562,7 +562,7 @@ fn eval_series_expression_points(
         );
     }
     let mut points = Vec::with_capacity(series_sample_count);
-    for idx in 0..series_sample_count {
+    for (idx, point) in x_points.iter().enumerate() {
         let y = eval_expression_at(
             expr,
             idx,
@@ -572,7 +572,7 @@ fn eval_series_expression_points(
             scalar_values,
             series_sample_count,
         )?;
-        points.push((x_points[idx].0, y));
+        points.push((point.0, y));
     }
     Ok(points)
 }

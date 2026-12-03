@@ -5,34 +5,30 @@ permissions:
   contents: read
 
 on:
-  pull_request:
+  workflow_call:
   workflow_dispatch:
+
+concurrency:
+  group: web-checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   web:
     name: Build and validate site and docs
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-        with:
-          cache-bin: false
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup show
 
       - name: Install and run oranda
-        run: |
-          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/latest/download/oranda-installer.sh | sh
-          oranda build
-          touch public/.nojekyll
-      
-      - name: Prepare HTML for link checking
-        run: |
-          mkdir -p /tmp/public/
-          cp -R public /tmp/public/h5v
+        run: bash scripts/check_site.sh "$RUNNER_TEMP/h5v-site-links"
 
       - name: Check HTML for broken internal links
         uses: untitaker/hyperlink@0.1.29
         with:
-          args: /tmp/public/
+          args: ${{ runner.temp }}/h5v-site-links/

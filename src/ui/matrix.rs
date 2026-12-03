@@ -713,20 +713,12 @@ fn render_cached_matrix(
         .iter()
         .find(|entry| entry.key == key)
         .map(|entry| entry.data.clone());
-    if cached.is_none()
-        && state
-            .matrix_viewport_state
-            .error
-            .as_ref()
-            .is_some_and(|(error_key, _)| error_key == &key)
+    if let Some((_, message)) = state
+        .matrix_viewport_state
+        .error
+        .as_ref()
+        .filter(|(error_key, _)| cached.is_none() && error_key == &key)
     {
-        let message = state
-            .matrix_viewport_state
-            .error
-            .as_ref()
-            .unwrap()
-            .1
-            .clone();
         crate::ui::std_comp_render::render_error(
             f,
             area,
@@ -925,20 +917,12 @@ pub fn render_compound_root_matrix(
             crate::ui::state::MatrixViewportData::Two(values) => Some(values.clone()),
             _ => None,
         });
-    if values.is_none()
-        && state
-            .matrix_viewport_state
-            .error
-            .as_ref()
-            .is_some_and(|(error_key, _)| error_key == &key)
+    if let Some((_, message)) = state
+        .matrix_viewport_state
+        .error
+        .as_ref()
+        .filter(|(error_key, _)| values.is_none() && error_key == &key)
     {
-        let message = state
-            .matrix_viewport_state
-            .error
-            .as_ref()
-            .unwrap()
-            .1
-            .clone();
         crate::ui::std_comp_render::render_error(
             f,
             area,
@@ -1402,11 +1386,11 @@ fn render_matrix_with_reader<T: Display>(
 
     if shape_len == 1 {
         let data = read_values(slice_selection)?;
-        let mut i = state.matrix_view_state.row_offset.min(
+        let row_start = state.matrix_view_state.row_offset.min(
             attr.shape[node.selected_row]
                 .saturating_sub(state.matrix_view_state.rows_currently_available),
         );
-        for (row_idx, d) in data.iter().enumerate() {
+        for (i, (row_idx, d)) in (row_start..).zip(data.iter().enumerate()) {
             let row_area = rows_areas[row_idx];
             let areas_split =
                 Layout::horizontal(vec![Constraint::Max(15), Constraint::Min(16)]).split(row_area);
@@ -1445,7 +1429,6 @@ fn render_matrix_with_reader<T: Display>(
             let value_line = result_render.render_as_line(d);
             f.render_widget(idx_line, idx_area);
             render_centered_matrix_cell(f, value_area, value_line, val_bg_color);
-            i += 1;
         }
     } else {
         let data = read_table(slice_selection)?;

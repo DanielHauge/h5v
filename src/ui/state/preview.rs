@@ -85,6 +85,8 @@ pub struct MatrixViewportRequest {
     pub selection: hdf5_metno::Selection,
 }
 
+// Preserve the existing inline viewport-worker message layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum MatrixViewportWork {
     Load(MatrixViewportRequest),
     Drain(Sender<()>),
@@ -118,6 +120,8 @@ pub struct ContentPreviewRequest {
     pub meta: DatasetMeta,
 }
 
+// Preserve the existing inline preview-worker message layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum ContentPreviewWork {
     Load(ContentPreviewRequest),
     Drain(Sender<()>),

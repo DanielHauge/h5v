@@ -53,7 +53,7 @@ fn fuzzy_search<'a>(paths: &'a [String], query: &str) -> Vec<&'a str> {
         .collect();
 
     // sort best matches first
-    results.sort_by(|a, b| b.0.cmp(&a.0));
+    results.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     results.into_iter().map(|(_, path)| path).collect()
 }

@@ -202,11 +202,15 @@ pub struct NavigationLoadRequest {
     pub node: Node,
 }
 
+// Preserve the existing inline worker-message layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum NavigationLoadWork {
     Load(NavigationLoadRequest),
     Drain(std::sync::mpsc::Sender<()>),
 }
 
+// Preserve the existing inline worker-result layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum NavigationLoadResult {
     Metadata {
         generation: u64,
@@ -232,6 +236,8 @@ pub struct TreeLoadRequest {
     pub node: Node,
 }
 
+// Preserve the existing inline worker-message layout and ownership.
+#[allow(clippy::large_enum_variant)]
 pub enum TreeLoadWork {
     Load(TreeLoadRequest),
     Drain(std::sync::mpsc::Sender<()>),

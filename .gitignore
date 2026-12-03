@@ -42,3 +42,6 @@ public/
 docs/book/html
 test_plugin/
 TODO
+
+# Local workflow progress
+.slim/deepwork/

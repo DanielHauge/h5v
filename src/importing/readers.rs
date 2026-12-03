@@ -48,9 +48,7 @@ pub(super) fn read_delimited_file(
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
     let mut columns = vec![Vec::new(); headers.len()];
-    let mut row_count = 0_usize;
-
-    for record in reader.records() {
+    for (row_count, record) in reader.records().enumerate() {
         let record = record.map_err(|error| {
             AppError::FileError(format!(
                 "Failed parsing '{}' as {}: {}",
@@ -63,7 +61,6 @@ pub(super) fn read_delimited_file(
         for (idx, column) in columns.iter_mut().enumerate() {
             column.push(record.get(idx).unwrap_or_default().to_string());
         }
-        row_count += 1;
     }
 
     Ok(TabularImport {
@@ -112,14 +109,11 @@ pub(super) fn read_xlsx_file(source_path: &Path) -> Result<TabularImport, AppErr
             .map(excel_cell_to_string)
             .collect::<Vec<_>>();
         let mut columns = vec![Vec::new(); headers.len()];
-        let mut row_count = 0_usize;
-
-        for row in rows {
+        for (row_count, row) in rows.enumerate() {
             ensure_sequence_width(row.len(), &mut headers, &mut columns, row_count);
             for (idx, column) in columns.iter_mut().enumerate() {
                 column.push(row.get(idx).map(excel_cell_to_string).unwrap_or_default());
             }
-            row_count += 1;
         }
 
         tables.push(ImportedTable {
@@ -169,7 +163,6 @@ pub(super) fn read_parquet_file(source_path: &Path) -> Result<TabularImport, App
         .map(|column| column.name().to_string())
         .collect::<Vec<_>>();
     let mut columns = vec![Vec::new(); headers.len()];
-    let mut row_count = 0_usize;
 
     let row_iter = reader.get_row_iter(None).map_err(|error| {
         AppError::FileError(format!(
@@ -178,7 +171,7 @@ pub(super) fn read_parquet_file(source_path: &Path) -> Result<TabularImport, App
             error
         ))
     })?;
-    for row in row_iter {
+    for (row_count, row) in row_iter.enumerate() {
         let row = row.map_err(|error| {
             AppError::FileError(format!(
                 "Failed decoding a row from Parquet file '{}': {}",
@@ -187,7 +180,6 @@ pub(super) fn read_parquet_file(source_path: &Path) -> Result<TabularImport, App
             ))
         })?;
         append_parquet_row(&row, &mut headers, &mut columns, row_count);
-        row_count += 1;
     }
 
     Ok(TabularImport {

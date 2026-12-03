@@ -494,9 +494,7 @@ pub(super) fn main_recover_loop(
                     event_result = combine_event_results(event_result, callback_result);
                 }
                 if !help_open_before && matches!(state.mode, state::Mode::Help) {
-                    let return_mode = match &state.help_return_mode {
-                        mode => mode_label(mode),
-                    };
+                    let return_mode = mode_label(&state.help_return_mode);
                     let callback_result =
                         dispatch_runtime_event(&mut state, "builtin.event.help_opened", |lua| {
                             let event = lua.create_table()?;

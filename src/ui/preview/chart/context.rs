@@ -268,69 +268,6 @@ pub(super) fn preview_context_height(
     5
 }
 
-#[cfg(test)]
-mod tests {
-    use ratatui::text::Line;
-
-    use super::preview_context_height;
-    use crate::ui::state::PreviewChartMode;
-
-    #[test]
-    fn boolean_precise_chart_values_are_colored_but_statistics_stay_numeric() {
-        use crate::ui::test_support::assert_text_color;
-        use ratatui::{
-            buffer::Buffer,
-            layout::Rect,
-            widgets::{Paragraph, Widget},
-        };
-        let _serial = crate::test_support::serial_test_guard();
-        for (value, text) in [(0.0, "false"), (1.0, "true")] {
-            let lines = super::preview_stats_lines("ROI", &[(0.0, value)], true, true)
-                .expect("point detail");
-            let area = Rect::new(0, 0, 50, 2);
-            let mut buffer = Buffer::empty(area);
-            Paragraph::new(lines).render(area, &mut buffer);
-            assert_text_color(
-                &buffer,
-                area,
-                text,
-                crate::configure::themed_color(|colors| colors.text.bool_value),
-            );
-            let numeric = super::preview_stats_lines("ROI", &[(0.0, value)], true, false)
-                .expect("numeric detail");
-            Paragraph::new(numeric).render(area, &mut buffer);
-            assert_text_color(
-                &buffer,
-                area,
-                &format!("{value:.4}"),
-                crate::configure::themed_color(|colors| colors.text.primary),
-            );
-        }
-        let unexpected = super::preview_stats_lines("ROI", &[(0.0, 2.0)], true, true)
-            .expect("unexpected imported byte");
-        assert_eq!(unexpected[1].to_string(), "value 2.0000");
-        let stats = super::preview_stats_lines("ROI", &[(0.0, 0.0), (1.0, 1.0)], false, true)
-            .expect("statistics");
-        assert_eq!(stats[1].to_string(), "mean 0.5000  min/max 0.0000/1.0000");
-    }
-
-    #[test]
-    fn histogram_context_height_tracks_its_one_or_two_stats_rows() {
-        assert_eq!(
-            preview_context_height(PreviewChartMode::Histogram, Some(&[Line::from("bins")])),
-            3
-        );
-        assert_eq!(
-            preview_context_height(
-                PreviewChartMode::Histogram,
-                Some(&[Line::from("bins"), Line::from("selection")]),
-            ),
-            4
-        );
-        assert_eq!(preview_context_height(PreviewChartMode::Line, None), 5);
-    }
-}
-
 fn histogram_info_lines(state: &AppState<'_>) -> Option<Vec<Line<'static>>> {
     let data = state.chart_preview_state.current_data.as_ref()?;
     let viewport = state.chart_preview_state.effective_viewport()?;
@@ -501,6 +438,8 @@ fn preview_view_lines(info: Option<&PageDisplayInfo<'_>>) -> Vec<Line<'static>> 
     ]
 }
 
+// Preserve the established panel-rendering interface without regrouping UI state.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_preview_context_panel(
     f: &mut Frame<'_>,
     area: &Rect,
@@ -779,5 +718,68 @@ pub(super) fn preview_x_axis_max(data_preview: &DatasetPlotingData) -> f64 {
     match data_preview.length {
         0 | 1 => 1.0,
         len => (len - 1) as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::text::Line;
+
+    use super::preview_context_height;
+    use crate::ui::state::PreviewChartMode;
+
+    #[test]
+    fn boolean_precise_chart_values_are_colored_but_statistics_stay_numeric() {
+        use crate::ui::test_support::assert_text_color;
+        use ratatui::{
+            buffer::Buffer,
+            layout::Rect,
+            widgets::{Paragraph, Widget},
+        };
+        let _serial = crate::test_support::serial_test_guard();
+        for (value, text) in [(0.0, "false"), (1.0, "true")] {
+            let lines = super::preview_stats_lines("ROI", &[(0.0, value)], true, true)
+                .expect("point detail");
+            let area = Rect::new(0, 0, 50, 2);
+            let mut buffer = Buffer::empty(area);
+            Paragraph::new(lines).render(area, &mut buffer);
+            assert_text_color(
+                &buffer,
+                area,
+                text,
+                crate::configure::themed_color(|colors| colors.text.bool_value),
+            );
+            let numeric = super::preview_stats_lines("ROI", &[(0.0, value)], true, false)
+                .expect("numeric detail");
+            Paragraph::new(numeric).render(area, &mut buffer);
+            assert_text_color(
+                &buffer,
+                area,
+                &format!("{value:.4}"),
+                crate::configure::themed_color(|colors| colors.text.primary),
+            );
+        }
+        let unexpected = super::preview_stats_lines("ROI", &[(0.0, 2.0)], true, true)
+            .expect("unexpected imported byte");
+        assert_eq!(unexpected[1].to_string(), "value 2.0000");
+        let stats = super::preview_stats_lines("ROI", &[(0.0, 0.0), (1.0, 1.0)], false, true)
+            .expect("statistics");
+        assert_eq!(stats[1].to_string(), "mean 0.5000  min/max 0.0000/1.0000");
+    }
+
+    #[test]
+    fn histogram_context_height_tracks_its_one_or_two_stats_rows() {
+        assert_eq!(
+            preview_context_height(PreviewChartMode::Histogram, Some(&[Line::from("bins")])),
+            3
+        );
+        assert_eq!(
+            preview_context_height(
+                PreviewChartMode::Histogram,
+                Some(&[Line::from("bins"), Line::from("selection")]),
+            ),
+            4
+        );
+        assert_eq!(preview_context_height(PreviewChartMode::Line, None), 5);
     }
 }

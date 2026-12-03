@@ -22,3 +22,4 @@
 - [Multichart](./multichart.md)
   - [Multichart expressions](./multichart-expressions.md)
 - [Troubleshooting and limits](./troubleshooting.md)
+- [Maintainer release guide](./releases.md)

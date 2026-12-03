@@ -55,10 +55,9 @@ pub(super) fn handle_navigation_load(tx_events: Sender<AppEvent>) -> Sender<Navi
             }
             match node.read_attributes() {
                 Ok(_) => {
-                    let attributes = node
-                        .computed_attributes
-                        .take()
-                        .expect("attributes were cached");
+                    let Some(attributes) = node.computed_attributes.take() else {
+                        unreachable!("successful read_attributes caches attributes");
+                    };
                     let _ = tx_events.send(AppEvent::NavigationLoad(
                         NavigationLoadResult::Attributes {
                             generation: request.generation,

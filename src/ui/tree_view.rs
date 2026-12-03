@@ -487,9 +487,10 @@ pub fn render_tree(f: &mut Frame, area: Rect, state: &mut AppState) {
             area_pos.x = area_pos.x + 3 + search_line_cursor as u16;
             set_input_cursor(f, area_pos);
 
-            let mut offset = 1;
             let visible_rows = area.height.saturating_sub(1) as usize;
-            for (i, result) in search_results.iter().skip(view_offset as usize).enumerate() {
+            for (offset, (i, result)) in
+                (1..).zip(search_results.iter().skip(view_offset as usize).enumerate())
+            {
                 if i >= visible_rows {
                     break;
                 }
@@ -506,7 +507,6 @@ pub fn render_tree(f: &mut Frame, area: Rect, state: &mut AppState) {
                 } else {
                     f.render_widget(result.clone(), area.offset(Offset { x: 3, y: offset }));
                 }
-                offset += 1;
             }
         }
         Mode::Help | Mode::Logs | Mode::MultiChart => {}

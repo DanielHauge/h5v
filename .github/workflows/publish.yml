@@ -1,0 +1,249 @@
+name: Publish prepared release
+
+on:
+  workflow_dispatch:
+    inputs:
+      prepare_run_id:
+        description: "Successful preparation run ID (initial promotion or draft retry)"
+        type: string
+        required: false
+      release_tag:
+        description: "Existing published stable tag (destination recovery)"
+        type: string
+        required: false
+      destination:
+        description: "Destination; preparation-run inputs allow only all or github"
+        type: choice
+        required: true
+        default: all
+        options: [all, github, crates, manifests, aur, site]
+
+permissions:
+  contents: read
+
+# Each destination has its own cross-version, non-cancelling lock. There is no
+# global publication lock and no dependency between independent publishers.
+jobs:
+  load:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.load.outputs.version }}
+      tag: ${{ steps.load.outputs.tag }}
+      source_sha: ${{ steps.load.outputs.source_sha }}
+      workflow_sha: ${{ steps.load.outputs.workflow_sha }}
+      prepare_run_id: ${{ steps.load.outputs.prepare_run_id }}
+      prepare_run_attempt: ${{ steps.load.outputs.prepare_run_attempt }}
+      promote: ${{ steps.load.outputs.promote }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Authenticate and validate frozen release inputs (read-only)
+        id: load
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DESTINATION: ${{ inputs.destination }}
+        run: |
+          python3 trusted/scripts/publish_release.py load \
+            --inputs "$RUNNER_TEMP/release-inputs" \
+            --prepare-run-id "$PREPARE_RUN_ID" --release-tag "$RELEASE_TAG" \
+            --destination "$DESTINATION"
+      - name: Preserve validated inputs for this dispatch's isolated jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs/*
+          if-no-files-found: error
+          retention-days: 14
+
+  github:
+    needs: load
+    if: needs.load.outputs.promote == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: h5v-publication-github-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs
+      - name: Create or resume immutable GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Administration:read only; used exclusively for the settings GET.
+          RELEASE_SETTINGS_READ_TOKEN: ${{ secrets.RELEASE_SETTINGS_READ_TOKEN }}
+        run: python3 trusted/scripts/publish_release.py github --inputs "$RUNNER_TEMP/release-inputs"
+
+  crates:
+    needs: [load, github]
+    if: >-
+      always() && needs.load.result == 'success' &&
+      (needs.github.result == 'success' ||
+       (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
+      (inputs.destination == 'all' || inputs.destination == 'crates')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: h5v-publication-crates-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs
+      - name: Install package verification dependencies and recorded toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake build-essential pkg-config libfontconfig1-dev libfreetype6-dev libexpat1-dev
+          rustup toolchain install 1.99.0 --profile minimal
+      - name: Reproduce archives and gate actual upload checksums through trusted Cargo credentials
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
+        run: python3 trusted/scripts/publish_release.py crates --inputs "$RUNNER_TEMP/release-inputs"
+
+  manifests:
+    needs: [load, github]
+    if: >-
+      always() && needs.load.result == 'success' &&
+      (needs.github.result == 'success' ||
+       (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
+      (inputs.destination == 'all' || inputs.destination == 'manifests')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: h5v-publication-manifests-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs
+      - name: Update only frozen Homebrew and Scoop manifests on latest main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 trusted/scripts/publish_release.py manifests --inputs "$RUNNER_TEMP/release-inputs"
+
+  aur:
+    needs: [load, github]
+    if: >-
+      always() && needs.load.result == 'success' &&
+      (needs.github.result == 'success' ||
+       (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
+      (inputs.destination == 'all' || inputs.destination == 'aur')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: h5v-publication-aur-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs
+      - name: Push prepared PKGBUILD and SRCINFO with pinned SSH host identity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          # Populate from an independently verified AUR host key, not ssh-keyscan.
+          AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
+        run: python3 trusted/scripts/publish_release.py aur --inputs "$RUNNER_TEMP/release-inputs"
+
+  site:
+    needs: [load, github]
+    if: >-
+      always() && needs.load.result == 'success' &&
+      (needs.github.result == 'success' ||
+       (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
+      (inputs.destination == 'all' || inputs.destination == 'site')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: h5v-publication-site-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-inputs
+      - name: Install recorded toolchain for trusted-current-main site tooling
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Build current docs using pinned Oranda 0.6.5
+        # A remote published release is required for the final integration gate.
+        # Preparation can validate structure/links, not future release selection.
+        run: bash trusted/scripts/check_site.sh "$RUNNER_TEMP/site-links"
+      - name: Validate internal hyperlinks
+        uses: untitaker/hyperlink@0.1.29
+        with:
+          args: ${{ runner.temp }}/site-links/
+      - name: Verify actual generated current-release download links after promotion
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 trusted/scripts/publish_release.py site \
+            --inputs "$RUNNER_TEMP/release-inputs" --public trusted/public
+      - name: Deploy verified current site without changing application tag
+        uses: JamesIves/github-pages-deploy-action@v4.4.1
+        with:
+          branch: gh-pages
+          folder: trusted/public
+          token: ${{ secrets.GITHUB_TOKEN }}
+          single-commit: true
