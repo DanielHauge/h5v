@@ -3,8 +3,7 @@
         "path_prefix": "h5v"
     },
     "styles": {
-        "theme": "hacker",
-        "favicon": "https://www.axo.dev/favicon.ico"
+        "theme": "hacker"
     },
     "components": {
         "changelog": true,
