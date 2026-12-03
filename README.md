@@ -72,6 +72,18 @@ h5v examples/h5v-example.h5 --script examples/h5v-example.h5v
 | cargo-binstall | `cargo binstall h5v` |
 | Build from source | `cargo install --locked h5v` |
 
+The recommended installers do not use sudo or request elevation. On Linux, macOS, and WSL, the shell installer chooses `/usr/local/bin` only when writable and already on `PATH`; otherwise it uses `~/.local/bin`. Explicit install-directory overrides are preserved. If needed, it offers a default-no terminal prompt before updating Bash or zsh startup files; unattended installs and other shells get manual instructions instead.
+
+On Windows, PowerShell and Git Bash/MSYS2/Cygwin default to `%LOCALAPPDATA%\Programs\h5v\bin` and append it to Windows **User** PATH, not machine PATH. Existing terminal processes may still need manual activation; a new tab does not always refresh the environment.
+
+To skip persistent PATH changes and the shell prompt:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DanielHauge/h5v/main/install.sh | sh -s -- --no-modify-path
+```
+
+For PowerShell options, download the script and run `.\install.ps1 -NoModifyPath`; do not pass script parameters to `iex`. A piped shell installer cannot change its parent shell's PATH. Follow the installer's quoted full-path/session commands if PATH setup is required or fails; optional PATH setup failure leaves the installed binary intact. See the [installation guide](https://danielhauge.github.io/h5v/book/installation.html) for startup files, options, and recovery.
+
 For a source build on Ubuntu 22.04:
 
 ```bash

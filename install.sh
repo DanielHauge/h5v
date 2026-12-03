@@ -6,19 +6,24 @@ REPO="${H5V_REPO:-DanielHauge/h5v}"
 INSTALL_DIR="${H5V_INSTALL_DIR-}"
 VERSION=""
 DRY_RUN=0
+NO_MODIFY_PATH=0
 
 usage() {
     cat <<'EOF'
 Install h5v from GitHub Releases.
 
 Usage:
-  install.sh [--version VERSION] [--repo OWNER/REPO] [--install-dir PATH] [--dry-run]
+  install.sh [--version VERSION] [--repo OWNER/REPO] [--install-dir PATH] [--dry-run] [--no-modify-path]
 
 Environment:
   H5V_REPO         Override the GitHub repository (default: DanielHauge/h5v)
   H5V_INSTALL_DIR  Override the install directory (default: /usr/local/bin when
-                   writable, otherwise ~/.local/bin on Unix or
-                   %LOCALAPPDATA%\Programs\h5v\bin on Windows shells)
+                   writable and already on PATH, otherwise ~/.local/bin on Unix or
+                    %LOCALAPPDATA%\Programs\h5v\bin on Windows shells)
+
+Unix PATH setup requires interactive consent (bash/zsh only).
+Windows shells register the native Windows User PATH by default.
+--no-modify-path disables persistent PATH changes and all setup prompts.
 EOF
 }
 
@@ -38,6 +43,10 @@ while [ "$#" -gt 0 ]; do
         ;;
     --dry-run)
         DRY_RUN=1
+        shift
+        ;;
+    --no-modify-path)
+        NO_MODIFY_PATH=1
         shift
         ;;
     -h | --help)
@@ -120,22 +129,11 @@ default_install_dir() {
     platform="$1"
 
     case "$platform" in
-    linux)
-        for dir in /usr/local/bin "$HOME/.local/bin"; do
-            if can_install_to "$dir"; then
-                printf '%s\n' "$dir"
-                return
-            fi
-        done
-        printf '%s\n' "$HOME/.local/bin"
-        ;;
-    macos)
-        for dir in /usr/local/bin "$HOME/.local/bin"; do
-            if can_install_to "$dir"; then
-                printf '%s\n' "$dir"
-                return
-            fi
-        done
+    linux | macos)
+        if path_contains /usr/local/bin && [ -d /usr/local/bin ] && can_install_to /usr/local/bin; then
+            printf '%s\n' /usr/local/bin
+            return
+        fi
         printf '%s\n' "$HOME/.local/bin"
         ;;
     windows)
@@ -145,6 +143,232 @@ default_install_dir() {
         printf '%s\n' "$HOME/.local/bin"
         ;;
     esac
+}
+
+path_contains() {
+    case ":${PATH-}:" in
+    *:"$1":*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+# Stage before replacing anything. Refuse symlinks, special files, and
+# unwritable locations rather than following or truncating user configuration.
+stage_config() {
+    config="$1"
+    [ ! -L "$config" ] || return 1
+    [ -d "$(dirname "$config")" ] && [ -w "$(dirname "$config")" ] || return 1
+    if [ -e "$config" ]; then
+        [ -f "$config" ] && [ -w "$config" ] || return 1
+        cp -p "$config" "$2" || return 1
+    else
+        : >"$2" || return 1
+        chmod 600 "$2" || return 1
+    fi
+    if ! grep -Fqx -- "$path_line" "$2"; then
+        printf '\n# h5v installer: append without changing command precedence\n%s\n' "$path_line" >>"$2" || return 1
+    fi
+}
+
+setup_unix_path() (
+    # Backups and staging live beside the files so replacement is atomic.
+    stage1=""
+    stage2=""
+    backup1=""
+    backup2=""
+    changed1=0
+    changed2=0
+    complete=0
+    restore_configs() {
+        if [ "$complete" -ne 1 ]; then
+            if [ "$changed1" -eq 1 ]; then
+                if [ -n "$backup1" ]; then
+                    if ! mv -f "$backup1" "$rc1"; then
+                        printf 'WARNING: Restore %s manually from backup %s.\n' "$(shell_quote "$rc1")" "$(shell_quote "$backup1")" >&2
+                        backup1=""
+                    fi
+                else rm -f "$rc1"; fi
+            fi
+            if [ "$changed2" -eq 1 ]; then
+                if [ -n "$backup2" ]; then
+                    if ! mv -f "$backup2" "$rc2"; then
+                        printf 'WARNING: Restore %s manually from backup %s.\n' "$(shell_quote "$rc2")" "$(shell_quote "$backup2")" >&2
+                        backup2=""
+                    fi
+                else rm -f "$rc2"; fi
+            fi
+        fi
+        for temporary in "$stage1" "$stage2" "$backup1" "$backup2"; do
+            [ -z "$temporary" ] || rm -f "$temporary"
+        done
+    }
+    trap restore_configs EXIT
+    trap 'exit 1' HUP INT TERM
+    stage1="$(mktemp "$(dirname "$rc1")/.h5v-path.XXXXXX")" || exit 1
+    stage_config "$rc1" "$stage1" || exit 1
+    if [ -e "$rc1" ]; then
+        backup1="$(mktemp "$(dirname "$rc1")/.h5v-backup.XXXXXX")" || exit 1
+        cp -p "$rc1" "$backup1" || exit 1
+    fi
+    if [ -n "$rc2" ]; then
+        stage2="$(mktemp "$(dirname "$rc2")/.h5v-path.XXXXXX")" || exit 1
+        stage_config "$rc2" "$stage2" || exit 1
+        if [ -e "$rc2" ]; then
+            backup2="$(mktemp "$(dirname "$rc2")/.h5v-backup.XXXXXX")" || exit 1
+            cp -p "$rc2" "$backup2" || exit 1
+        fi
+    fi
+    mv -f "$stage1" "$rc1" || exit 1
+    changed1=1
+    if [ -n "$rc2" ]; then
+        mv -f "$stage2" "$rc2" || exit 1
+        changed2=1
+    fi
+    complete=1
+)
+
+setup_windows_path() {
+    native_dir=""
+    if command -v cygpath >/dev/null 2>&1; then
+        native_dir="$(cygpath -aw "$INSTALL_DIR")" || return 1
+    else
+        case "$INSTALL_DIR" in
+        [A-Za-z]:[\\/]*) native_dir="$INSTALL_DIR" ;;
+        *) return 1 ;;
+        esac
+    fi
+    powershell=""
+    for candidate in powershell.exe pwsh.exe; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            powershell="$candidate"
+            break
+        fi
+    done
+    [ -n "$powershell" ] || return 1
+    # Never interpolate paths into PowerShell code, or persist the MSYS PATH.
+    H5V_NATIVE_INSTALL_DIR="$native_dir" "$powershell" -NoProfile -NonInteractive -Command '
+$ErrorActionPreference = "Stop"
+$dir = $env:H5V_NATIVE_INSTALL_DIR
+$key = $null
+try {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    if ($null -eq $key) { throw "Cannot open or create the writable User Environment registry key." }
+    $exists = $key.GetValueNames() -contains "Path"
+    $kind = if ($exists) {
+        $key.GetValueKind("Path")
+    } else {
+        [Microsoft.Win32.RegistryValueKind]::ExpandString
+    }
+    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String -and
+        $kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+        throw "User PATH is not a string registry value."
+    }
+    $old = $key.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if (($exists -and $old -isnot [string]) -or ($null -ne $old -and $old -isnot [string])) {
+        throw "User PATH is not a string registry value."
+    }
+    $found = $false
+    foreach ($entry in ($old -split ";")) {
+        if ($entry.Trim().Trim([char]34).TrimEnd([char[]]"\/").Equals($dir.TrimEnd([char[]]"\/"), [StringComparison]::OrdinalIgnoreCase)) {
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) {
+        $separator = if ([string]::IsNullOrEmpty($old) -or $old.EndsWith(";")) { "" } else { ";" }
+        $key.SetValue("Path", $old + $separator + $dir, $kind)
+    }
+} finally {
+    if ($null -ne $key) { $key.Dispose() }
+}
+' || return 1
+}
+
+finish_install() {
+    installed="${INSTALL_DIR}/${binary_name}"
+    quoted_dir="$(shell_quote "$INSTALL_DIR")"
+    path_line='case ":${PATH-}:" in *:'"$quoted_dir"':*) ;; *) export PATH="${PATH:+${PATH}:}"'"$quoted_dir"' ;; esac'
+    shell_hint="${SHELL-}"
+    shell_kind="${shell_hint##*/}"
+    rc1=""
+    rc2=""
+    case "$shell_kind" in
+    bash)
+        rc1="$HOME/.bashrc"
+        for login_file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+            if [ -e "$login_file" ] || [ -L "$login_file" ]; then
+                rc2="$login_file"
+                break
+            fi
+        done
+        [ -n "$rc2" ] || rc2="$HOME/.profile"
+        ;;
+    zsh) rc1="${ZDOTDIR:-$HOME}/.zshrc" ;;
+    esac
+
+    printf 'Installed h5v to %s\n' "$installed"
+    printf 'Run directly: %s --help\n' "$(shell_quote "$installed")"
+    if [ "$NO_MODIFY_PATH" -eq 0 ]; then
+        if [ "$platform" = windows ]; then
+            if setup_windows_path; then
+                printf 'Native Windows User PATH is configured; no machine PATH or shell profiles were changed.\n'
+                printf 'This cannot update the invoking shell. A new process must inherit the updated Windows User PATH.\n'
+            else
+                printf 'WARNING: Windows User PATH setup failed or native PowerShell/path conversion is unavailable. The binary is installed.\n' >&2
+                printf 'Manually append the native Windows form of %s to your User Path in Windows Environment Variables (not the Unix/MSYS PATH).\n' "$(shell_quote "$INSTALL_DIR")" >&2
+            fi
+        elif ! path_contains "$INSTALL_DIR" && [ -n "$rc1" ]; then
+            if (: </dev/tty) 2>/dev/null; then
+                printf 'Detected shell hint: %s. Append PATH setup to these exact files:\n  %s\n' "${SHELL-}" "$(shell_quote "$rc1")" >/dev/tty
+                if [ -n "$rc2" ]; then printf '  %s\n' "$(shell_quote "$rc2")" >/dev/tty; fi
+                printf 'Directory to append: %s\nAllow these persistent changes? [y/N] ' "$quoted_dir" >/dev/tty
+                answer=""
+                IFS= read -r answer </dev/tty || answer=""
+                case "$answer" in
+                y | Y | yes | YES)
+                    if setup_unix_path; then
+                        printf 'PATH setup saved. It takes effect only in shells that read the listed files; the invoking shell is unchanged.\n'
+                    else
+                        printf 'WARNING: PATH setup failed; the binary remains installed. Existing configuration was preserved unless a restore warning appears above. Use the manual session command below, or safely append it to your shell configuration.\n' >&2
+                    fi
+                    ;;
+                *) printf 'Persistent PATH setup declined; configuration unchanged.\n' ;;
+                esac
+            else
+                printf 'No interactive terminal; persistent PATH setup skipped.\n'
+            fi
+        fi
+    fi
+
+    found="$(command -v h5v 2>/dev/null || :)"
+    if [ -z "$found" ] && [ "$platform" = windows ]; then
+        found="$(command -v h5v.exe 2>/dev/null || :)"
+    fi
+    if [ -n "$found" ] && [ "$found" -ef "$installed" ]; then
+        printf 'Ready: h5v resolves to the installed binary in the inherited PATH.\n'
+    else
+        printf 'Installed; PATH/session activation is still required for this binary.\n'
+        if [ -n "$found" ]; then
+            printf 'Existing h5v shadows this installation: %s\nNo commands were removed or reordered; use the full path above.\n' "$(shell_quote "$found")"
+        fi
+        if [ "$platform" != windows ]; then
+            if [ -n "$rc1" ]; then
+                printf 'For the current %s session (without sourcing any rc files):\n  %s\n' "$shell_kind" "$path_line"
+                if [ "$shell_kind" = bash ]; then printf '  hash -r\n'; else printf '  rehash\n'; fi
+            else
+                printf 'Unknown shell hint: %s. Manually append %s to PATH using your shell documentation, or use the full path above.\n' "${SHELL-unknown}" "$quoted_dir"
+            fi
+        else
+            printf 'The invoking shell is unchanged. For the current Git Bash/MSYS2/Cygwin POSIX-shell session, run:\n  %s\n  hash -r\n' "$path_line"
+            printf 'This session-only append preserves existing command precedence; native Windows User PATH changes apply only to processes that inherit them.\n'
+        fi
+    fi
 }
 
 latest_tag() {
@@ -224,6 +448,13 @@ esac
 if [ -z "$INSTALL_DIR" ]; then
     INSTALL_DIR="$(default_install_dir "$platform")"
 fi
+if [ "$platform" = windows ]; then
+    INSTALL_DIR="$(to_shell_path "$INSTALL_DIR")"
+fi
+case "$INSTALL_DIR" in
+/* | [A-Za-z]:[\\/]*) ;;
+*) INSTALL_DIR="$(pwd -P)/$INSTALL_DIR" ;;
+esac
 
 if [ -n "$VERSION" ]; then
     version="$(normalize_version "$VERSION")"
@@ -282,10 +513,4 @@ if [ "$platform" != "windows" ]; then
     chmod 755 "${INSTALL_DIR}/${binary_name}"
 fi
 
-printf 'Installed h5v to %s/%s\n' "$INSTALL_DIR" "$binary_name"
-case ":$PATH:" in
-*":${INSTALL_DIR}:"*) ;;
-*)
-    printf 'Note: %s is not currently on PATH.\n' "$INSTALL_DIR" >&2
-    ;;
-esac
+finish_install

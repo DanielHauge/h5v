@@ -1,0 +1,28 @@
+name: Installers
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  shell:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test shell installer
+        run: python3 -m unittest discover -s tests -p test_install_sh.py
+
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test PowerShell installer
+        run: pwsh -NoProfile -File tests/test_install_ps1.ps1
+      - name: Test shell installer Windows PATH payload
+        run: pwsh -NoProfile -File tests/test_install_windows_path.ps1
