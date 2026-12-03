@@ -186,7 +186,7 @@ jobs:
             BIN: h5v.exe
             ARCHIVE_FORMAT: zip
           - NAME: macos-arm64
-            OS: macos-14
+            OS: macos-15
             TARGET: aarch64-apple-darwin
             BIN: h5v
             ARCHIVE_FORMAT: tar.gz
