@@ -11,8 +11,9 @@ use crate::{
     h5f::{ComputedAttributes, H5FNode, MetadataRowKind},
 };
 
-use super::state::{
-    AppState, AttributeViewSelection, AttributesHitbox, Focus, MetadataCellHitbox, Mode,
+use super::{
+    chrome::pane_border_style,
+    state::{AppState, AttributeViewSelection, AttributesHitbox, Focus, MetadataCellHitbox, Mode},
 };
 
 const PROPERTY_GRID_GAP: u16 = 3;
@@ -439,9 +440,10 @@ pub fn render_info_attributes(
 
     let attr_header_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(configure::themed_color(|colors| {
-            colors.surface.panel_border
-        })))
+        .border_style(pane_border_style(
+            matches!(state.focus, Focus::Attributes),
+            &state.mode,
+        ))
         .border_type(ratatui::widgets::BorderType::Rounded)
         .title(configure::configured_symbol(|symbols| symbols.title.meta).to_string())
         .bg(bg)

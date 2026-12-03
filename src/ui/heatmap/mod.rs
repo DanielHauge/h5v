@@ -81,7 +81,13 @@ pub fn render_heatmap(
         ds.refresh()?;
     }
     if attr.is_empty() {
-        render_empty_dataset(f, area);
+        render_empty_dataset(
+            f,
+            &area.inner(ratatui::layout::Margin {
+                horizontal: 1,
+                vertical: 1,
+            }),
+        );
         return Ok(());
     }
 

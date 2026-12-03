@@ -232,7 +232,7 @@ mod tests {
         reset_config(ThemeName::Dark);
         let sizes = PaneSizes::default();
         let (default_panels, _) = make_panels_rect(Rect::new(0, 0, 120, 40), &Mode::Normal, &sizes);
-        assert_eq!(default_panels[0].width, 31);
+        assert_eq!(default_panels[0].width, 19);
 
         set_auto_layout_settings(&AutoLayoutSettings {
             tree: PanelLayoutSizes::new(LayoutSize::max(60), LayoutSize::percent(16)),
@@ -341,6 +341,156 @@ mod tests {
             }
         }
         reset_config(ThemeName::Dark);
+    }
+
+    #[test]
+    fn pane_border_colors_follow_focus_in_dark_and_light_layouts() {
+        let _guard = crate::test_support::serial_test_guard();
+        for theme in [ThemeName::Dark, ThemeName::Light] {
+            reset_config(theme);
+            let active = crate::configure::themed_color(|colors| colors.accent.symbol);
+            let inactive = crate::configure::themed_color(|colors| colors.help.muted);
+            assert_ne!(active, inactive);
+            for width in [120, 80] {
+                let mut state = renderer_state();
+                state.show_tree_view = true;
+                state.root.borrow_mut().computed_attributes =
+                    Some(crate::h5f::ComputedAttributes {
+                        longest_name_length: 0,
+                        attributes: vec![],
+                        rendered_rows: vec![],
+                    });
+                state.compute_tree_view();
+                let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+                for focus in [
+                    Focus::Content,
+                    Focus::Attributes,
+                    Focus::Tree(LastFocused::Content),
+                    Focus::Tree(LastFocused::Attributes),
+                ] {
+                    state.focus = focus.clone();
+                    terminal
+                        .draw(|frame| draw_app_frame(frame, &mut state, None))
+                        .unwrap();
+                    let panes = [
+                        (
+                            state.ui_layout.tree.unwrap().outer,
+                            matches!(focus, Focus::Tree(_)),
+                        ),
+                        (
+                            state.ui_layout.attributes.as_ref().unwrap().outer,
+                            matches!(focus, Focus::Attributes),
+                        ),
+                        (
+                            state.ui_layout.content.unwrap(),
+                            matches!(focus, Focus::Content),
+                        ),
+                    ];
+                    let buffer = terminal.backend().buffer();
+                    for (area, focused) in panes {
+                        for position in [
+                            (area.x, area.y),
+                            (area.right() - 1, area.y),
+                            (area.x, area.bottom() - 1),
+                            (area.right() - 1, area.bottom() - 1),
+                        ] {
+                            let cell = &buffer[position];
+                            assert!(
+                                matches!(cell.symbol(), "╭" | "╮" | "╰" | "╯"),
+                                "missing pane border at {position:?}"
+                            );
+                            assert_eq!(cell.fg, if focused { active } else { inactive });
+                        }
+                    }
+                    for (area, focused) in &panes[..2] {
+                        assert_eq!(
+                            buffer[(area.x, area.y)].bg,
+                            crate::configure::themed_color(|colors| {
+                                if *focused {
+                                    colors.surface.focus_bg
+                                } else {
+                                    colors.surface.bg
+                                }
+                            })
+                        );
+                    }
+                    let tree = state.ui_layout.tree.as_ref().unwrap();
+                    assert_eq!(
+                        buffer[(tree.inner.x, tree.inner.y)].bg,
+                        crate::configure::themed_color(|colors| {
+                            if matches!(focus, Focus::Tree(_)) {
+                                colors.surface.highlight_bg
+                            } else {
+                                colors.surface.bg
+                            }
+                        })
+                    );
+                    for separator in [
+                        state.ui_layout.tree_separator.unwrap(),
+                        state.ui_layout.attributes_separator.unwrap(),
+                    ] {
+                        let rendered: String = (separator.area.y..separator.area.bottom())
+                            .flat_map(|y| {
+                                (separator.area.x..separator.area.right())
+                                    .map(move |x| buffer[(x, y)].symbol())
+                            })
+                            .collect();
+                        assert!(rendered.contains(if separator.area.width == 1 {
+                            "↔"
+                        } else {
+                            "↕"
+                        }));
+                        assert!(!rendered.contains("drag"));
+                    }
+                }
+            }
+        }
+        reset_config(ThemeName::Dark);
+    }
+
+    #[test]
+    fn content_outline_survives_empty_dataset_views() {
+        use crate::ui::{state::ContentShowMode, test_support::dataset_node};
+
+        let _guard = crate::test_support::serial_test_guard();
+        reset_config(ThemeName::Dark);
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        let file = hdf5_metno::File::create(temporary.path()).unwrap();
+        let dataset = file
+            .new_dataset::<f64>()
+            .shape((0, 2, 2))
+            .create("empty")
+            .unwrap();
+        let mut state = renderer_state();
+        *state.root.borrow_mut() = dataset_node(&dataset);
+        state.compute_tree_view();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for mode in [
+            ContentShowMode::Preview,
+            ContentShowMode::Matrix,
+            ContentShowMode::Heatmap,
+        ] {
+            state.content_mode = mode.handle();
+            for focus in [Focus::Content, Focus::Attributes] {
+                state.focus = focus.clone();
+                terminal
+                    .draw(|frame| draw_app_frame(frame, &mut state, None))
+                    .unwrap();
+                let area = state.ui_layout.content.unwrap();
+                let border = &terminal.backend().buffer()[(area.x, area.y)];
+                assert_eq!(border.symbol(), "╭");
+                assert_eq!(
+                    border.fg,
+                    crate::configure::themed_color(|colors| {
+                        if matches!(focus, Focus::Content) {
+                            colors.accent.symbol
+                        } else {
+                            colors.help.muted
+                        }
+                    })
+                );
+            }
+        }
     }
 
     #[test]

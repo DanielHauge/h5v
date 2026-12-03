@@ -146,8 +146,6 @@ pub(crate) fn render_separator(frame: &mut Frame<'_>, separator: PaneSeparator, 
         area.y += area.height / 2;
         area.height = 1;
         "↔"
-    } else if area.width >= 10 {
-        " drag ↕ "
     } else {
         "↕"
     };
@@ -182,6 +180,44 @@ pub(crate) fn render_separator(frame: &mut Frame<'_>, separator: PaneSeparator, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separators_render_only_resize_symbols() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _guard = crate::test_support::serial_test_guard();
+        for kind in [
+            PaneSplit::TreeWidth,
+            PaneSplit::TreeHeight,
+            PaneSplit::AttributesHeight,
+        ] {
+            for width in [8, 120] {
+                let (_, separator) = split_panes(
+                    Rect::new(0, 0, width, 40),
+                    kind,
+                    [Constraint::Percentage(30), Constraint::Fill(1)],
+                    &PaneSizes::default(),
+                );
+                let Some(separator) = separator else {
+                    continue;
+                };
+                let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+                for active in [false, true] {
+                    terminal
+                        .draw(|frame| render_separator(frame, separator, active))
+                        .unwrap();
+                    let rendered: String = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect();
+                    assert_eq!(rendered.trim(), if kind.horizontal() { "↔" } else { "↕" });
+                }
+            }
+        }
+    }
 
     #[test]
     fn pane_splits_stay_inside_tiny_and_resized_terminals() {

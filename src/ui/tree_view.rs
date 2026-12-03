@@ -14,7 +14,10 @@ use crate::{
     ui::{cursor::set_input_cursor, mchart::MultiChartState, std_comp_render::render_error},
 };
 
-use super::state::{AppState, Focus, Mode, TreeHitbox};
+use super::{
+    chrome::pane_border_style,
+    state::{AppState, Focus, Mode, TreeHitbox},
+};
 
 #[derive(Debug)]
 pub struct TreeItem<'a> {
@@ -355,9 +358,10 @@ pub fn render_tree(f: &mut Frame, area: Rect, state: &mut AppState) {
     };
     let header_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(configure::themed_color(|colors| {
-            colors.surface.panel_border
-        })))
+        .border_style(pane_border_style(
+            matches!(state.focus, Focus::Tree(_)),
+            &state.mode,
+        ))
         .border_type(ratatui::widgets::BorderType::Rounded)
         .title(configure::configured_symbol(|symbols| symbols.title.tree).to_string())
         .bg(bg)

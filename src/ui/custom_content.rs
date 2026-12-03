@@ -29,12 +29,10 @@ pub(crate) fn render_custom_content_mode(
     state: &AppState<'_>,
     handle: &ContentModeHandle,
 ) -> Result<(), AppError> {
-    let body_area = ratatui::layout::Rect {
-        x: area.x,
-        y: area.y.saturating_add(1),
-        width: area.width,
-        height: area.height.saturating_sub(1),
-    };
+    let body_area = area.inner(ratatui::layout::Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
     if body_area.width == 0 || body_area.height == 0 {
         return Ok(());
     }

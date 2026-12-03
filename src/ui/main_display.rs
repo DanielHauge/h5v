@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
     Frame,
 };
 
@@ -24,13 +24,14 @@ use crate::{
 
 use super::{
     attributes::{prepare_metadata_layout, render_info_attributes},
+    chrome::pane_border_style,
     matrix::{
         render_compound_root_matrix, render_matrix, render_not_yet_implemented,
         render_opaque_matrix, render_projected_matrix, render_varlen_u8_matrix,
     },
     panes::{split_panes, PaneSeparator, PaneSizes, PaneSplit},
     preview::render_preview,
-    state::{AppState, ContentShowMode},
+    state::{AppState, ContentShowMode, Focus},
     std_comp_render::render_empty_dataset,
 };
 
@@ -112,10 +113,20 @@ pub fn render_main_display(
     state.ui_layout.matrix_rows.clear();
     state.ui_layout.matrix_cells.clear();
 
+    let content_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(pane_border_style(
+            matches!(state.focus, Focus::Content),
+            &state.mode,
+        ));
+    let content_inner = content_block.inner(content_area);
+
     if show_metadata {
         if let Some(error) = metadata_error_message(&node) {
             f.render_widget(
                 Paragraph::new(format!("Dataset metadata unavailable: {error}"))
+                    .block(content_block)
                     .alignment(Alignment::Center)
                     .style(
                         Style::default().bg(configure::themed_color(|colors| colors.surface.bg)),
@@ -129,6 +140,7 @@ pub fn render_main_display(
     if show_metadata && matches!(node.node, Node::Dataset(_, DatasetMetaState::Pending(_))) {
         f.render_widget(
             Paragraph::new("Loading dataset metadata...")
+                .block(content_block)
                 .alignment(Alignment::Center)
                 .style(Style::default().bg(configure::themed_color(|colors| colors.surface.bg))),
             content_area,
@@ -169,6 +181,7 @@ pub fn render_main_display(
             _ => "Group",
         };
         let paragraph = Paragraph::new(no_data_message)
+            .block(content_block)
             .alignment(Alignment::Center)
             .style(
                 Style::default()
@@ -271,8 +284,9 @@ pub fn render_main_display(
         _ => configure::themed_color(|colors| colors.surface.bg),
     };
     f.render_widget(
-        Paragraph::new(title)
-            .alignment(Alignment::Center)
+        content_block
+            .title(title)
+            .title_alignment(Alignment::Center)
             .style(Style::default().bg(bg_color)),
         content_area,
     );
@@ -294,7 +308,7 @@ pub fn render_main_display(
                 }
             };
             if attr.is_empty() {
-                render_empty_dataset(f, &content_area);
+                render_empty_dataset(f, &content_inner);
                 return Ok(());
             }
             if attr.is_compound_container() {

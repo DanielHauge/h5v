@@ -5,6 +5,27 @@ use ratatui::{
 
 use crate::configure;
 
+use super::state::Mode;
+
+pub(crate) fn pane_border_style(focused: bool, mode: &Mode) -> Style {
+    let active = focused
+        && matches!(
+            mode,
+            Mode::Normal
+                | Mode::AttributeCreateDialog
+                | Mode::AttributeDeleteDialog
+                | Mode::FixedStringOverflowDialog
+                | Mode::FixedStringResizeDialog
+        );
+    Style::default().fg(configure::themed_color(|colors| {
+        if active {
+            colors.accent.symbol
+        } else {
+            colors.help.muted
+        }
+    }))
+}
+
 pub(crate) fn rounded_panel(title: impl Into<String>) -> Block<'static> {
     rounded_panel_with_style(title, Style::default())
 }
