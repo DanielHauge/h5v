@@ -75,7 +75,8 @@ class StageReleaseTests(unittest.TestCase):
         return {name: (self.root / name).read_bytes() for name in FILES}
 
     def run_stage(self, version="1.2.3", default_root=False):
-        command = [sys.executable, str(SCRIPT), "--version", version]
+        # Bind leading-dash values explicitly so argparse passes them to validation.
+        command = [sys.executable, str(SCRIPT), f"--version={version}"]
         if not default_root:
             command += ["--root", str(self.root)]
         return subprocess.run(command, cwd=self.root, capture_output=True, text=True)
