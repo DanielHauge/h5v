@@ -56,7 +56,7 @@ def approved_token(request):
         return DENIED
     manifest = json.loads(approval.read_bytes(), object_pairs_hook=unique_object)
     version = manifest.get("version")
-    if (type(manifest.get("schema")) is not int or manifest["schema"] != 1
+    if (type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2)
             or manifest.get("toolchain") != "1.99.0"
             or not isinstance(version, str) or not re.fullmatch(VERSION, version)
             or manifest.get("tag") != f"v{version}"):

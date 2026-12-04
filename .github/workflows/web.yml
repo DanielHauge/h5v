@@ -6,6 +6,11 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      changelog_artifact:
+        description: Same-run preparation artifact containing the frozen CHANGELOG.md
+        type: string
+        required: false
   workflow_dispatch:
 
 concurrency:
@@ -22,6 +27,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: inputs.changelog_artifact != ''
+        with:
+          name: ${{ inputs.changelog_artifact }}
+          path: ${{ runner.temp }}/frozen
+      - name: Use the frozen candidate changelog
+        if: inputs.changelog_artifact != ''
+        run: |
+          test -s "$RUNNER_TEMP/frozen/CHANGELOG.md"
+          cp "$RUNNER_TEMP/frozen/CHANGELOG.md" CHANGELOG.md
       - name: Install pinned Rust toolchain
         run: rustup show
 

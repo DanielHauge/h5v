@@ -115,6 +115,18 @@ class CredentialTests(unittest.TestCase):
         self.approval.write_text(json.dumps(data))
         self.assert_denied(self.launch())
 
+    def test_schema_two_approves_only_exact_crate_checksum_and_other_schemas_are_denied(self):
+        data = json.loads(self.approval.read_text())
+        data.update(schema=2, base_tag="v1.2.2", base_sha="c" * 40)
+        data["files"]["CHANGELOG.md"] = "d" * 64
+        self.approval.write_text(json.dumps(data))
+        self.assertIn("Ok", self.launch()[0])
+        for checksum in ("a" * 64, "d" * 64):
+            self.assert_denied(self.launch(dict(self.request, cksum=checksum)))
+        for schema in (True, "2", 3):
+            self.approval.write_text(json.dumps(dict(data, schema=schema)))
+            self.assert_denied(self.launch())
+
     def test_unsupported_operations(self):
         for request in (
             dict(self.request, kind="login"),

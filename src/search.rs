@@ -18,15 +18,14 @@ impl Debug for Searcher {
     }
 }
 
-pub fn full_traversal(g: &Group) -> Vec<String> {
-    let traversal_result =
-        g.iter_visit_default(vec![], |group, name, _, acc| match group.group(name) {
-            Ok(g) => {
-                acc.push(g.name());
-                let grand_children = full_traversal(&g);
-                acc.extend(grand_children);
-
-                true
+pub fn full_traversal(group: &Group) -> Vec<String> {
+    let mut paths = vec![];
+    let traversal_result = group.iter_visit_default(|name, _| {
+        match group.group(name) {
+            Ok(child) => {
+                paths.push(child.name());
+                let grand_children = full_traversal(&child);
+                paths.extend(grand_children);
             }
             Err(_) => {
                 let base_name = if group.name() == "/" {
@@ -34,11 +33,12 @@ pub fn full_traversal(g: &Group) -> Vec<String> {
                 } else {
                     group.name() + "/"
                 };
-                acc.push(format!("{}{}", base_name, name));
-                true
+                paths.push(format!("{}{}", base_name, name));
             }
-        });
-    traversal_result.unwrap_or_default()
+        }
+        Ok(())
+    });
+    traversal_result.map(|()| paths).unwrap_or_default()
 }
 
 pub(crate) fn fuzzy_match_score(candidate: &str, query: &str) -> Option<i64> {
@@ -171,7 +171,25 @@ impl Searcher {
 #[allow(clippy::unwrap_used)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{fuzzy_highlight_spans, Searcher};
+    use super::{full_traversal, fuzzy_highlight_spans, Searcher};
+
+    #[test]
+    fn full_traversal_returns_absolute_paths_in_depth_first_order() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = hdf5_metno::File::create(temp.path()).expect("create HDF5 file");
+        let group = file.create_group("group").expect("create group");
+        group
+            .new_dataset::<u8>()
+            .create("nested")
+            .expect("create nested dataset");
+        file.new_dataset::<u8>()
+            .create("root")
+            .expect("create root dataset");
+
+        let root = file.as_group().expect("open root group");
+        assert_eq!(full_traversal(&root), ["/group", "/group/nested", "/root"]);
+    }
 
     #[test]
     fn returns_raw_result_paths() {

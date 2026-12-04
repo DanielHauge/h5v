@@ -1,10 +1,18 @@
 name: Publish prepared release
 
 on:
+  workflow_run:
+    workflows: ["Prepare release"]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       prepare_run_id:
         description: "Successful preparation run ID (initial promotion or draft retry)"
+        type: string
+        required: false
+      prepare_run_attempt:
+        description: "Exact positive preparation attempt (optional; requires prepare_run_id)"
         type: string
         required: false
       release_tag:
@@ -25,7 +33,17 @@ permissions:
 # global publication lock and no dependency between independent publishers.
 jobs:
   load:
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.name == 'Prepare release' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.repository.full_name == github.repository &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.status == 'completed' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -39,6 +57,7 @@ jobs:
       prepare_run_id: ${{ steps.load.outputs.prepare_run_id }}
       prepare_run_attempt: ${{ steps.load.outputs.prepare_run_attempt }}
       promote: ${{ steps.load.outputs.promote }}
+      destination: ${{ steps.load.outputs.destination }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -50,14 +69,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+          PREPARE_RUN_ATTEMPT: ${{ inputs.prepare_run_attempt }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          DESTINATION: ${{ inputs.destination }}
+          DESTINATION: ${{ inputs.destination || 'all' }}
         run: |
           python3 trusted/scripts/publish_release.py load \
             --inputs "$RUNNER_TEMP/release-inputs" \
-            --prepare-run-id "$PREPARE_RUN_ID" --release-tag "$RELEASE_TAG" \
+            --prepare-run-id "$PREPARE_RUN_ID" --prepare-run-attempt "$PREPARE_RUN_ATTEMPT" \
+            --release-tag "$RELEASE_TAG" \
             --destination "$DESTINATION"
-      - name: Preserve validated inputs for this dispatch's isolated jobs
+      - name: Preserve validated inputs for this run's isolated jobs
         uses: actions/upload-artifact@v4
         with:
           name: validated-release-${{ github.run_id }}-${{ github.run_attempt }}
@@ -77,6 +98,7 @@ jobs:
     concurrency:
       group: h5v-publication-github-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -90,9 +112,16 @@ jobs:
       - name: Create or resume immutable GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           # Administration:read only; used exclusively for the settings GET.
           RELEASE_SETTINGS_READ_TOKEN: ${{ secrets.RELEASE_SETTINGS_READ_TOKEN }}
-        run: python3 trusted/scripts/publish_release.py github --inputs "$RUNNER_TEMP/release-inputs"
+          # Configure a fine-grained PAT for this repository (Contents: write,
+          # Workflows: write) to guarantee exact-SHA promotion of older
+          # sources. GITHUB_TOKEN may be denied when workflow files differ.
+          RELEASE_PROMOTION_TOKEN: ${{ secrets.RELEASE_PROMOTION_TOKEN }}
+        run: |
+          python3 trusted/scripts/publish_release.py github --inputs "$RUNNER_TEMP/release-inputs" \
+            --release-tag "$RELEASE_TAG"
 
   crates:
     needs: [load, github]
@@ -100,7 +129,7 @@ jobs:
       always() && needs.load.result == 'success' &&
       (needs.github.result == 'success' ||
        (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
-      (inputs.destination == 'all' || inputs.destination == 'crates')
+      (needs.load.outputs.destination == 'all' || needs.load.outputs.destination == 'crates')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     environment: release
@@ -110,6 +139,7 @@ jobs:
     concurrency:
       group: h5v-publication-crates-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -138,7 +168,7 @@ jobs:
       always() && needs.load.result == 'success' &&
       (needs.github.result == 'success' ||
        (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
-      (inputs.destination == 'all' || inputs.destination == 'manifests')
+      (needs.load.outputs.destination == 'all' || needs.load.outputs.destination == 'manifests')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -148,6 +178,7 @@ jobs:
     concurrency:
       group: h5v-publication-manifests-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -169,7 +200,7 @@ jobs:
       always() && needs.load.result == 'success' &&
       (needs.github.result == 'success' ||
        (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
-      (inputs.destination == 'all' || inputs.destination == 'aur')
+      (needs.load.outputs.destination == 'all' || needs.load.outputs.destination == 'aur')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -179,6 +210,7 @@ jobs:
     concurrency:
       group: h5v-publication-aur-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -203,7 +235,7 @@ jobs:
       always() && needs.load.result == 'success' &&
       (needs.github.result == 'success' ||
        (needs.github.result == 'skipped' && needs.load.outputs.promote == 'false')) &&
-      (inputs.destination == 'all' || inputs.destination == 'site')
+      (needs.load.outputs.destination == 'all' || needs.load.outputs.destination == 'site')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -213,6 +245,7 @@ jobs:
     concurrency:
       group: h5v-publication-site-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -226,6 +259,10 @@ jobs:
           path: ${{ runner.temp }}/release-inputs
       - name: Install recorded toolchain for trusted-current-main site tooling
         run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Install verified frozen changelog into the trusted site checkout
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 trusted/scripts/publish_release.py site-inputs --inputs "$RUNNER_TEMP/release-inputs"
       - name: Build current docs using pinned Oranda 0.6.5
         # A remote published release is required for the final integration gate.
         # Preparation can validate structure/links, not future release selection.

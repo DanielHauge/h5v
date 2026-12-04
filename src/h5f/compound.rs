@@ -997,7 +997,7 @@ mod tests {
         let dtype = dataset.dtype().expect("get compound datatype");
         let scalar = file
             .new_dataset_builder()
-            .empty_as(&dtype.to_descriptor().expect("describe compound datatype"))
+            .empty_as(dtype.to_descriptor().expect("describe compound datatype"))
             .shape(())
             .create("scalar")
             .expect("create compound scalar");

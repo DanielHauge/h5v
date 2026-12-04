@@ -295,64 +295,58 @@ impl H5FNode {
             return Ok(());
         }
 
-        let has_children = match &self.node {
+        let group: &Group = match &self.node {
             Node::File(file) => file,
             Node::Group(group, _) => group,
             Node::Broken(_) => unreachable!("It should be guarded by the previous match"),
             Node::Dataset(_, _) => unreachable!("It should be guarded by the previous match"),
         };
 
-        let (
-            hard_groups,
-            external_groups,
-            soft_groups,
-            hard_datasets,
-            external_datasets,
-            soft_datasets,
-            broken_externals,
-        ) = has_children.iter_visit_default(
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]),
-            |group, name, link, nodes| {
-                let is_link = link.link_type != LinkType::Hard;
-                match group.loc_type_by_name(name) {
-                    Ok(LocationType::Group) => {
-                        if let Ok(child) = group.group(name) {
-                            match link.link_type {
-                                LinkType::Hard => nodes.0.push(child),
-                                LinkType::External => nodes.1.push(child),
-                                LinkType::Soft => nodes.2.push(child),
-                            }
-                        } else if link.link_type == LinkType::External {
-                            nodes
-                                .6
-                                .push((name.to_string(), group.filename().to_string()));
+        let mut hard_groups = vec![];
+        let mut external_groups = vec![];
+        let mut soft_groups = vec![];
+        let mut hard_datasets = vec![];
+        let mut external_datasets = vec![];
+        let mut soft_datasets = vec![];
+        let mut broken_externals = vec![];
+        group.iter_visit_default(|name, link| {
+            let is_link = link.link_type != LinkType::Hard;
+            match group.loc_type_by_name(name) {
+                Ok(LocationType::Group) => {
+                    if let Ok(child) = group.group(name) {
+                        match link.link_type {
+                            LinkType::Hard => hard_groups.push(child),
+                            LinkType::External => external_groups.push(child),
+                            LinkType::Soft => soft_groups.push(child),
                         }
+                    } else if link.link_type == LinkType::External {
+                        broken_externals.push((name.to_string(), group.filename().to_string()));
                     }
-                    Ok(LocationType::Dataset) => {
-                        if is_link {
-                            match link.link_type {
-                                LinkType::External => {
-                                    nodes.4.push((group.clone(), name.to_string()))
-                                }
-                                LinkType::Soft => nodes.5.push((group.clone(), name.to_string())),
-                                _ => {}
-                            }
-                        } else {
-                            nodes.3.push((group.clone(), name.to_string()));
-                        }
-                    }
-                    Ok(_) if link.link_type == LinkType::External => nodes
-                        .6
-                        .push((name.to_string(), group.filename().to_string())),
-                    Ok(_) => {}
-                    Err(_) if link.link_type == LinkType::External => nodes
-                        .6
-                        .push((name.to_string(), group.filename().to_string())),
-                    Err(_) => {}
                 }
-                true
-            },
-        )?;
+                Ok(LocationType::Dataset) => {
+                    if is_link {
+                        match link.link_type {
+                            LinkType::External => {
+                                external_datasets.push((group.clone(), name.to_string()))
+                            }
+                            LinkType::Soft => soft_datasets.push((group.clone(), name.to_string())),
+                            _ => {}
+                        }
+                    } else {
+                        hard_datasets.push((group.clone(), name.to_string()));
+                    }
+                }
+                Ok(_) if link.link_type == LinkType::External => {
+                    broken_externals.push((name.to_string(), group.filename().to_string()));
+                }
+                Ok(_) => {}
+                Err(_) if link.link_type == LinkType::External => {
+                    broken_externals.push((name.to_string(), group.filename().to_string()));
+                }
+                Err(_) => {}
+            }
+            Ok(())
+        })?;
 
         let groups = hard_groups
             .into_iter()

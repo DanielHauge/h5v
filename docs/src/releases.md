@@ -2,8 +2,9 @@
 
 Releases have three stages: **CI**, **Prepare release**
 (`.github/workflows/release.yml`), then **Publish prepared release**
-(`.github/workflows/publish.yml`). Preparation validates and freezes a candidate;
-publication promotes those same inputs to selected destinations.
+(`.github/workflows/publish.yml`). After CI passes, dispatch preparation once
+from `main` with no inputs. Preparation validates and freezes a candidate;
+a separate publication run starts automatically and promotes those same inputs.
 
 ## First setup
 
@@ -29,6 +30,13 @@ publication promotes those same inputs to selected destinations.
   **Administration: read**. It checks the immutability setting only; it does
   not create releases or change settings. The regular `GITHUB_TOKEN` cannot
   perform this administrative read. Do not grant Administration write.
+- To ensure promotion can recover after `main` advances and workflow files
+  change, configure `RELEASE_PROMOTION_TOKEN` in the protected `release`
+  environment: a fine-grained PAT restricted to this repository with
+  **Contents: write** and **Workflows: write**. It is separate from the required
+  `RELEASE_SETTINGS_READ_TOKEN` and is used only for tag and draft mutations
+  for the exact frozen candidate. It is optional when GitHub permits those
+  writes with `GITHUB_TOKEN`. Repository rules still apply.
 - Provide `CARGO_TOKEN` for crates.io and `AUR_SSH_PRIVATE_KEY` for the AUR
   package. AUR publication also requires `AUR_KNOWN_HOSTS`: an independently
   verified SSH `known_hosts` entry for `aur.archlinux.org`. Restrict these
@@ -44,12 +52,15 @@ publication promotes those same inputs to selected destinations.
 - Allow the publication workflow's declared `GITHUB_TOKEN` permissions:
   Actions read access for candidate retrieval and contents write access for
   release tags/assets, repository manifests, and the Pages branch. Validation
-  and preparation do not need publication credentials.
+  and preparation do not need publication credentials. Automatic handoff does
+  not need a PAT; the existing immutability read token is still required.
 - All five publishing jobs (`github`, `crates`, `manifests`, `aur`, and `site`)
   use the environment named **`release`**. Configure that environment's
-  protection rules and publication secrets in repository settings; required
-  reviewer approval is recommended. Merely naming an environment does not
-  enable approval. The read-only input-loading job is not a publisher.
+  deployment branch policy to allow only `main`, and configure protection
+  rules and publication secrets in repository settings. Required reviewer
+  approval is recommended and still applies to automatic publication. Merely
+  naming an environment does not enable approval. The read-only input-loading
+  job is not a publisher.
 - Choose a repository policy for automated Homebrew/Scoop manifest updates.
   Branch protection may reject the workflow's direct updates; arrange an
   explicitly permitted automation path or handle the updates through the
@@ -76,18 +87,40 @@ Local checks are not evidence that every platform installer works or that
 anything has been published. Inspect the preparation platform jobs and the
 individual publication jobs.
 
-## Prepare an explicit version
+## Start a release
 
 1. Wait for CI on the intended `main` revision to pass.
-2. Dispatch **Prepare release** from `main` with a stable version such as
-   `1.2.3`, **without** a leading `v`. Choose the version explicitly; it is not
-   inferred from a changelog or recalculated during promotion.
-3. Inspect the captured `source_sha` and the complete preparation result.
-   Preparation captures an exact source commit, stages the version in frozen
-   source, and validates the candidate. It creates no public tag or release.
-4. Record the successful preparation run ID and attempt. The final candidate is
-   the Actions artifact `release-candidate-RUN_ID-RUN_ATTEMPT`, not an
-   intermediate platform artifact.
+2. In Actions, run **Prepare release** on branch `main` with no inputs, or use:
+
+   ```bash
+   gh workflow run release.yml --ref main
+   ```
+
+3. Inspect the captured `source_sha` and the preparation result. Preparation
+   stages the derived version in frozen source without committing a version
+   bump or creating a public tag or release. The tag will point to the original
+   source commit, not to the staged source.
+4. If a candidate was prepared, record the successful preparation run ID and
+   attempt. The final candidate is the immutable Actions artifact
+   `release-candidate-RUN_ID-RUN_ATTEMPT`, not an intermediate platform
+   artifact. Follow the separate **Publish prepared release** run for approval
+   and destination results.
+
+Preparation uses git-cliff and Conventional Commits to derive the next stable
+SemVer from the highest published stable version tag (`vX.Y.Z`). An existing
+stable baseline is required, and the source commit must descend from it.
+Features bump the minor version, fixes bump the patch version, and breaking
+changes bump the major version even from `0.x`, preserving the legacy bump
+policy. Generated manifest-maintenance commits are ignored. With no eligible
+changes, preparation explicitly stops before building and there is no release
+to publish.
+
+Publication jobs proceed only after preparation has successfully validated,
+packaged, and checked the candidate on all platforms. The completion handoff
+binds publication to the exact successful preparation run, attempt, and
+source commit. There is no tag-triggered release step: pushes made with
+`GITHUB_TOKEN` do not trigger a new tag-push workflow. Do not add a tag-push
+trigger when configuring the promotion token.
 
 If preparation fails, choose **Re-run all jobs**, not only failed jobs, or make
 a fresh preparation dispatch. Intermediate artifacts include the run attempt;
@@ -98,36 +131,33 @@ or newly captured source SHA. No version is consumed before promotion:
 preparation does not create a public tag or publish a crate.
 
 The candidate contains `release-manifest.json`, `release-source.tar.gz`,
-release notes, the two versioned `.crate` archives, platform archives and
-installers with checksum sidecars, and `package-manager-assets.tar.gz`.
-The manifest records the repository, version/tag, source and workflow SHAs,
-preparation run/attempt, toolchain, and SHA-256 inventory. Publication validates
-this identity against the successful preparation run rather than trusting an
-arbitrary uploaded manifest.
-
-Illustrative commands (replace the version and run ID):
-
-```bash
-gh workflow run release.yml --ref main -f version=1.2.3
-# Inspect Actions and record the successful preparation run ID.
-gh workflow run publish.yml --ref main \
-  -f prepare_run_id=123456789 -f destination=all
-```
+release notes, the full frozen `CHANGELOG.md`, the two versioned `.crate`
+archives, platform archives and installers with checksum sidecars, and
+`package-manager-assets.tar.gz`. The manifest records the repository,
+version/tag, baseline tag and commit, source and workflow SHAs, preparation
+run/attempt, toolchain, and SHA-256 inventory. Publication validates this
+identity against the successful preparation run rather than trusting an
+arbitrary uploaded manifest. The GitHub release uses the frozen notes and
+ships the full changelog for the site; neither is regenerated on retry.
 
 CI cancels superseded validation runs to avoid wasting work. Publication is
 non-cancelling and serialized independently for each destination across
 versions; an unrelated validation run must not cancel publication.
 
-## Promote the candidate
+## Publication runs and destinations
 
-**Publish prepared release** accepts **exactly one** selector:
+**Publish prepared release** automatically promotes the candidate to `all`.
+For manual recovery, dispatch it from `main` with **exactly one** selector:
 
-- `prepare_run_id`: a successful preparation run; required for first promotion.
-- `release_tag`: an already published stable release tag, including `v`, such
-  as `v1.2.3`; used for destination recovery from durable release assets.
+- `prepare_run_id`: a successful preparation run. Supply `prepare_run_attempt`
+  with the original attempt number for exact draft recovery.
+- `release_tag`: a complete, published immutable stable release tag, including
+  `v`, such as `v1.2.3`; used for destination recovery from durable release
+  assets.
 
 `destination` is one of `all`, `github`, `crates`, `manifests`, `aur`, or `site`.
-First promotion must use `prepare_run_id` with `all` or `github`.
+Manual promotion before publication completes must use the preparation run
+selector with `all` or `github`.
 
 | Destination | Effect |
 | --- | --- |
@@ -135,14 +165,15 @@ First promotion must use `prepare_run_id` with `all` or `github`.
 | `crates` | Publishes `h5v-macros` first, waits for registry availability, then publishes `h5v` from the frozen versioned source. |
 | `manifests` | Updates this repository's Homebrew formula and Scoop manifest using prepared files. |
 | `aur` | Updates the AUR package using the prepared `PKGBUILD` and `.SRCINFO`. |
-| `site` | Builds and deploys current trusted `main` documentation/tooling, bound to the selected latest stable release. |
+| `site` | Builds and deploys current trusted `main` documentation/tooling, bound to the selected latest stable release and its frozen changelog when present. |
 | `all` | Promotes GitHub assets first, then runs the other destinations independently. |
 
-GitHub assets must be available before consumers of their download links:
-package-manager manifests, AUR, and the site. A site/AUR/manifest failure does
-not block crates.io publication. WinGet manifests are generated release
-materials only; this workflow does not submit them upstream. The Debian
-package is a downloadable `.deb` asset, not an apt repository.
+GitHub publication must succeed and verify immutability before downstream
+publication starts. Package-manager manifests, AUR, and the site consume the
+GitHub download links. A site/AUR/manifest failure does not block crates.io
+publication. WinGet manifests are generated release materials only; this
+workflow does not submit them upstream. The Debian package is a downloadable
+`.deb` asset, not an apt repository.
 
 The site, repository manifests, and AUR package are mutable destinations and
 accept only the latest stable release; older releases must not overwrite their
@@ -174,10 +205,34 @@ the application source, version, archives, and checksums remain those of the
 original candidate. GitHub's **Re-run jobs** uses the original workflow revision
 and is not the way to pick up a pipeline fix.
 
-If GitHub publication failed partway through a draft release, retry with the
-**same `prepare_run_id`** and `destination=github` (or `all`), not `release_tag`.
-This built-in recovery path requires the original candidate artifact to remain
-available. Complete GitHub publication before attempting tag-based recovery.
+If GitHub publication failed before publishing the release, retry with the
+**original `prepare_run_id` and exact `prepare_run_attempt`** and
+`destination=github` (or `all`), not `release_tag`. This built-in recovery path
+requires the original candidate artifact to remain available:
+
+```bash
+gh workflow run publish.yml --ref main \
+  -f prepare_run_id=123456789 -f prepare_run_attempt=1 -f destination=github
+```
+
+After `main` advances and workflow files differ, GitHub's
+[workflow-scope enforcement](https://blog.github.com/changelog/2023-11-02-github-actions-enforcing-workflow-scope-when-creating-a-release/)
+can reject tag or release creation at the older frozen SHA with `GITHUB_TOKEN`.
+If that happens, configure or fix `RELEASE_PROMOTION_TOKEN` and retry with
+the same preparation run and attempt. Do not rebuild or tag current `main`
+instead.
+
+Complete GitHub publication before attempting tag-based recovery. Previously
+published immutable releases with complete recovery assets can still be
+recovered by tag, including those prepared before `CHANGELOG.md` was added to
+the candidate. Recovery of destinations from a published release does not
+need `RELEASE_PROMOTION_TOKEN`.
+
+If publication reports that the candidate is stale or its baseline changed,
+inspect the actual GitHub release and destination results before preparing
+again. If an unfinished or unclaimed draft or tag blocks a release, recover the
+exact candidate where possible; otherwise stop for maintainer review. A new
+preparation does not resolve that conflict.
 
 Retries may upload missing assets and accept already-present data only when
 the exact expected digests match. Enforce the expected checksum for each

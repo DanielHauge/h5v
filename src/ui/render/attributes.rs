@@ -488,7 +488,7 @@ mod tests {
         let file = File::create(&path).expect("failed creating temp hdf5 file");
         let attr = file
             .new_attr_builder()
-            .empty_as(&TypeDescriptor::Compound(compound))
+            .empty_as(TypeDescriptor::Compound(compound))
             .create("compound")
             .expect("failed creating compound attr");
         let dtype = attr.dtype().expect("failed getting attr dtype");
@@ -581,7 +581,7 @@ mod tests {
         let file = File::create(&path).expect("failed creating temp hdf5 file");
         let attr = file
             .new_attr_builder()
-            .empty_as(&TypeDescriptor::Compound(compound))
+            .empty_as(TypeDescriptor::Compound(compound))
             .create("compound")
             .expect("failed creating compound attr");
 

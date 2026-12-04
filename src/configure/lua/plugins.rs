@@ -754,7 +754,7 @@ fn read_plugin_manifest(plugin_root: &Path) -> Result<PluginManifest, String> {
             manifest_path.display()
         )
     })?;
-    let manifest: toml::Value = manifest_source.parse().map_err(|error| {
+    let manifest: toml::Table = manifest_source.parse().map_err(|error| {
         format!(
             "Invalid plugin manifest '{}': {error}",
             manifest_path.display()
@@ -780,7 +780,7 @@ fn read_plugin_manifest(plugin_root: &Path) -> Result<PluginManifest, String> {
 }
 
 fn required_toml_string(
-    manifest: &toml::Value,
+    manifest: &toml::Table,
     field: &str,
     manifest_path: &Path,
 ) -> Result<String, String> {

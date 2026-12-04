@@ -329,7 +329,7 @@ mod tests {
             let file = hdf5_metno::File::create(temp.path()).expect("create file");
             let attr = file
                 .new_attr_builder()
-                .empty_as(&hdf5_metno::types::TypeDescriptor::FixedAscii(5))
+                .empty_as(hdf5_metno::types::TypeDescriptor::FixedAscii(5))
                 .create("text")
                 .expect("create attr");
             super::write_fixed_string_scalar_attr_from_text(&attr, "abc", 5, true)

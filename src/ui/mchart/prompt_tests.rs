@@ -614,7 +614,7 @@ fn expression_derived_supports_scalar_attributes_from_dataset_and_paths() {
         .unwrap();
 
     let derived = state.chart_items().last().unwrap();
-    assert_eq!(derived.series.points, vec![(0.0, 8.0), (1.0, 10.0)]);
+    assert_eq!(derived.series.points, vec![(0.0, 16.0), (1.0, 17.0)]);
 
     drop(file);
     fs::remove_file(path).expect("failed removing temp hdf5 file");

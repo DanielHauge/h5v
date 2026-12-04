@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Trusted-current-main publisher; frozen archives are data, never helper code.
 
-Only `load` is read-only. Other subcommands are for approved Actions jobs, not
-local validation. Recovery never rebuilds application binaries or changes a tag.
+Publication subcommands are for approved Actions jobs, not local validation.
+Recovery never rebuilds application binaries or changes a tag.
 GitHub/API errors other than an explicit 404 fail closed.
+To reliably promote an older frozen SHA, configure RELEASE_PROMOTION_TOKEN as a
+fine-grained PAT for this repository with Contents: write and Workflows: write.
 """
 
 import argparse
@@ -32,6 +34,12 @@ SHA = r"[0-9a-f]{40}"
 DIGEST = r"[0-9a-f]{64}"
 TOOLCHAIN = "1.99.0"
 MANIFEST = "release-manifest.json"
+CHANGELOG = "CHANGELOG.md"
+PREPARE_NAME = "Prepare release"
+PREPARE_PATH = ".github/workflows/release.yml"
+POSITIVE = r"[1-9][0-9]*"
+SETTINGS_TOKEN = "RELEASE_SETTINGS_READ_TOKEN"
+PROMOTION_TOKEN = "RELEASE_PROMOTION_TOKEN"
 DESTINATIONS = ("all", "github", "crates", "manifests", "aur", "site")
 
 
@@ -58,21 +66,37 @@ def sha256(data):
 
 def command(args, *, cwd=None, env=None):
     env = dict(os.environ if env is None else env)
-    env.pop("RELEASE_SETTINGS_READ_TOKEN", None)
+    for key in (SETTINGS_TOKEN, PROMOTION_TOKEN):
+        env.pop(key, None)
     return subprocess.run(args, cwd=cwd, env=env, check=True, capture_output=True).stdout
 
 
-def api(repo, suffix, *, method="GET", payload=None, missing=False, auth_env=None):
+def api(repo, suffix, *, method="GET", payload=None, missing=False, auth_env=None, pagination=False):
     """Use gh's authenticated API, retaining HTTP status even on gh exit 1."""
     env = {key: value for key, value in os.environ.items()
-           if key != "RELEASE_SETTINGS_READ_TOKEN"}
-    if auth_env is not None:
-        require(auth_env == "RELEASE_SETTINGS_READ_TOKEN" and suffix == "immutable-releases"
-                and method == "GET" and payload is None and not missing,
-                "settings credential is restricted to the immutable-releases GET")
+           if key not in (SETTINGS_TOKEN, PROMOTION_TOKEN)}
+    if auth_env == SETTINGS_TOKEN:
+        require(suffix == "immutable-releases" and method == "GET" and payload is None and not missing,
+                 "settings credential is restricted to the immutable-releases GET")
         token = os.environ.get(auth_env)
         require(token and token.strip(), "RELEASE_SETTINGS_READ_TOKEN is required for promotion")
         env["GH_TOKEN"] = token
+    elif auth_env == PROMOTION_TOKEN:
+        require(not missing and not pagination and isinstance(payload, dict) and (
+            (method == "POST" and suffix == "releases" and payload.get("draft") is True
+             and isinstance(payload.get("target_commitish"), str)
+             and re.fullmatch(SHA, payload["target_commitish"]))
+            or (method == "POST" and suffix == "git/refs"
+                and isinstance(payload.get("sha"), str) and re.fullmatch(SHA, payload["sha"])
+                and isinstance(payload.get("ref"), str) and re.fullmatch(f"refs/tags/v{VERSION}", payload["ref"]))
+            or (method == "PATCH" and re.fullmatch(f"releases/{POSITIVE}", suffix)
+                and payload.get("draft") is False)
+        ), "promotion credential is restricted to exact-SHA draft creation, tag creation, and final publication")
+        token = os.environ.get(auth_env, "").strip()
+        if token:
+            env["GH_TOKEN"] = token
+    else:
+        require(auth_env is None, "unknown GitHub API credential")
     args = ["gh", "api", "--include", "--method", method,
             "-H", "Accept: application/vnd.github+json",
             "-H", "X-GitHub-Api-Version: 2022-11-28", f"repos/{repo}/{suffix}"]
@@ -87,18 +111,31 @@ def api(repo, suffix, *, method="GET", payload=None, missing=False, auth_env=Non
     match = re.match(rb"HTTP/\S+ (\d{3})", header)
     require(separator and match, f"unparseable gh API response: {suffix}")
     status = int(match[1])
-    if auth_env is not None:
+    if auth_env == SETTINGS_TOKEN:
         require(result.returncode == 0 and status == 200,
                 f"immutable release settings GET requires HTTP 200; received HTTP {status}")
+    if auth_env == PROMOTION_TOKEN and (result.returncode != 0 or not 200 <= status < 300):
+        hint = ""
+        if status in (403, 404):
+            hint = ("; check repository rules and RELEASE_PROMOTION_TOKEN permissions"
+                    if token else "; check repository rules and token permissions. If GITHUB_TOKEN cannot publish "
+                    "the exact frozen SHA, configure RELEASE_PROMOTION_TOKEN (repository-scoped "
+                    "Contents: write and Workflows: write)")
+        raise ValueError(f"GitHub promotion API {suffix}: HTTP {status}{hint}")
     if status == 404 and missing:
         return None
     require(result.returncode == 0 and 200 <= status < 300,
             f"GitHub API {suffix}: HTTP {status}: {result.stderr.decode(errors='replace')}")
-    return decode(body) if body.strip() else {}
+    data = decode(body) if body.strip() else {}
+    if pagination:
+        # Increment our own fixed repository API URL; never follow header URLs.
+        link = re.search(rb"^link:[ \t]*(.*)$", header, re.IGNORECASE | re.MULTILINE)
+        return data, bool(link and re.search(rb';\s*rel="next"[ \t]*(?:[,;]|$)', link[1]))
+    return data
 
 
 def require_immutable_settings(repo):
-    settings = api(repo, "immutable-releases", auth_env="RELEASE_SETTINGS_READ_TOKEN")
+    settings = api(repo, "immutable-releases", auth_env=SETTINGS_TOKEN)
     require(isinstance(settings, dict) and settings.get("enabled") is True,
             "native immutable releases must be enabled before promotion")
 
@@ -107,11 +144,11 @@ def pages(repo, suffix, key=None):
     result = []
     for page in range(1, 1001):
         separator = "&" if "?" in suffix else "?"
-        data = api(repo, f"{suffix}{separator}per_page=100&page={page}")
+        data, more = api(repo, f"{suffix}{separator}per_page=100&page={page}", pagination=True)
         entries = data[key] if key else data
         require(isinstance(entries, list), "invalid paginated response")
         result.extend(entries)
-        if len(entries) < 100:
+        if not more:
             return result
     raise ValueError("pagination limit exceeded")
 
@@ -121,7 +158,7 @@ def binary(repo, suffix):
                     f"repos/{repo}/{suffix}"])
 
 
-def inventory(version):
+def inventory(version, schema=1):
     binaries = {
         f"h5v-x86_64-unknown-linux-gnu-v{version}.tar.gz",
         f"h5v-aarch64-apple-darwin-v{version}.tar.gz",
@@ -129,33 +166,44 @@ def inventory(version):
         f"h5v-x86_64-pc-windows-msvc-v{version}.msi",
         f"h5v_{version}_amd64.deb",
     }
-    return binaries | {f"{name}.sha256" for name in binaries} | {
+    files = binaries | {f"{name}.sha256" for name in binaries} | {
         "release-source.tar.gz", "release-notes.md", "package-manager-assets.tar.gz",
         f"h5v-{version}.crate", f"h5v-macros-{version}.crate",
     }
+    return files | {CHANGELOG} if schema == 2 else files
 
 
 def validate_manifest(data, repo):
     require(isinstance(data, dict) and type(data.get("schema")) is int
-            and data["schema"] == 1, "unsupported manifest schema")
-    require(set(data) == {
+            and data["schema"] in (1, 2), "unsupported manifest schema")
+    fields = {
         "schema", "repository", "version", "tag", "source_sha", "workflow_sha",
         "prepare_run_id", "prepare_run_attempt", "toolchain", "files",
-    }, "manifest fields mismatch")
+    }
+    if data["schema"] == 2:
+        fields |= {"base_tag", "base_sha"}
+    require(set(data) == fields, "manifest fields mismatch")
     require(data.get("repository") == repo, "manifest repository mismatch")
     version = data.get("version", "")
     require(isinstance(version, str) and re.fullmatch(VERSION, version),
             "expected stable version")
     require(data.get("tag") == f"v{version}", "manifest tag mismatch")
-    for key in ("source_sha", "workflow_sha"):
+    if data["schema"] == 2:
+        base = data["base_tag"]
+        require(isinstance(base, str) and re.fullmatch(f"v{VERSION}", base),
+                "invalid stable base tag")
+        require(version_tuple(base[1:]) < version_tuple(version), "version must advance frozen base")
+    for key in ("source_sha", "workflow_sha") + (("base_sha",) if data["schema"] == 2 else ()):
         require(isinstance(data.get(key), str) and re.fullmatch(SHA, data[key]),
                 f"invalid {key}")
+    if data["schema"] == 2:
+        require(data["base_sha"] != data["source_sha"], "source must advance the frozen base commit")
     for key in ("prepare_run_id", "prepare_run_attempt"):
-        require(isinstance(data.get(key), str) and re.fullmatch(r"[1-9][0-9]*", data[key]),
+        require(isinstance(data.get(key), str) and re.fullmatch(POSITIVE, data[key]),
                 f"invalid {key}")
     require(data.get("toolchain") == TOOLCHAIN, "toolchain mismatch")
     files = data.get("files")
-    require(isinstance(files, dict) and set(files) == inventory(version),
+    require(isinstance(files, dict) and set(files) == inventory(version, data["schema"]),
             "unsafe or incomplete manifest inventory")
     require(all(isinstance(value, str) and re.fullmatch(DIGEST, value)
                 for value in files.values()), "invalid file digest")
@@ -178,26 +226,57 @@ def validate_files(root, repo):
     return data
 
 
-def trusted_preparation(repo, data, dispatch_sha):
-    run_id, attempt = data["prepare_run_id"], data["prepare_run_attempt"]
-    run = api(repo, f"actions/runs/{run_id}/attempts/{attempt}")
-    require(str(run.get("id")) == run_id and str(run.get("run_attempt")) == attempt,
-            "preparation run/attempt mismatch")
+def preparation_identity(repo, run):
     require(run.get("repository", {}).get("full_name") == repo
-            and run.get("head_repository", {}).get("full_name") == repo,
-            "preparation repository mismatch")
+            and (run.get("head_repository") or {}).get("full_name") == repo,
+             "preparation repository mismatch")
     require(run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main"
             and run.get("status") == "completed" and run.get("conclusion") == "success",
             "preparation must be a successful manual run on main")
+    require(run.get("path") in (PREPARE_PATH, f"{PREPARE_PATH}@main", f"{PREPARE_PATH}@refs/heads/main")
+            and run.get("name") == PREPARE_NAME
+            and type(run.get("workflow_id")) is int and run["workflow_id"] > 0,
+             "unexpected preparation workflow")
+    require(all(type(run.get(key)) is int and run[key] > 0 for key in ("id", "run_attempt")),
+            "invalid preparation run/attempt")
+    source = run.get("head_sha")
+    require(isinstance(source, str) and re.fullmatch(SHA, source), "invalid preparation SHA")
+    return {"prepare_run_id": str(run["id"]), "prepare_run_attempt": str(run["run_attempt"]),
+            "workflow_sha": source, "source_sha": source}
+
+
+def completion_identity(repo, event):
+    require(event.get("action") == "completed" and event.get("repository", {}).get("full_name") == repo,
+            "unexpected workflow_run completion event")
+    run, workflow = event["workflow_run"], event["workflow"]
+    identity = preparation_identity(repo, run)
+    require(workflow.get("id") == run["workflow_id"] and workflow.get("path") == PREPARE_PATH
+            and workflow.get("name") == PREPARE_NAME, "unexpected completion workflow")
+    return identity, run["workflow_id"]
+
+
+def trusted_run(repo, run_id, attempt, dispatch_sha, expected=None, workflow_id=None):
+    require(re.fullmatch(POSITIVE, run_id) and re.fullmatch(POSITIVE, attempt),
+            "invalid preparation run ID or attempt")
+    run = api(repo, f"actions/runs/{run_id}/attempts/{attempt}")
+    identity = preparation_identity(repo, run)
+    require(identity["prepare_run_id"] == run_id and identity["prepare_run_attempt"] == attempt,
+            "preparation run/attempt mismatch")
+    if expected is not None:
+        require(all(expected[key] == value for key, value in identity.items()),
+                "source/workflow SHA differs from the exact preparation attempt")
+    require(workflow_id is None or run["workflow_id"] == workflow_id, "completion workflow ID mismatch")
     workflow = api(repo, f"actions/workflows/{run['workflow_id']}")
-    require(workflow.get("path") == ".github/workflows/release.yml"
-            and run.get("path") == ".github/workflows/release.yml",
-            "unexpected preparation workflow")
-    require(run.get("head_sha") == data["workflow_sha"] == data["source_sha"],
-            "manifest source/workflow SHA differs from preparation")
-    comparison = api(repo, f"compare/{data['workflow_sha']}...{dispatch_sha}")
+    require(workflow.get("id") == run["workflow_id"] and workflow.get("path") == PREPARE_PATH
+            and workflow.get("name") == PREPARE_NAME, "unexpected preparation workflow")
+    comparison = api(repo, f"compare/{identity['workflow_sha']}...{dispatch_sha}")
     require(comparison.get("status") in ("ahead", "identical"),
-            "preparation SHA is not an ancestor of trusted dispatch main")
+             "preparation SHA is not an ancestor of trusted dispatch main")
+    return identity
+
+
+def trusted_preparation(repo, data, dispatch_sha):
+    trusted_run(repo, data["prepare_run_id"], data["prepare_run_attempt"], dispatch_sha, expected=data)
 
 
 def candidate_artifact(repo, run_id, attempt, source_sha, *, durable=False):
@@ -299,22 +378,27 @@ def tag_sha(repo, tag):
     raise ValueError("tag nesting exceeded")
 
 
-def load(repo, destination, prepare_run_id, release_tag, output, dispatch_sha):
+def load(repo, destination, prepare_run_id, release_tag, output, dispatch_sha, *,
+         prepare_run_attempt="", completion=None):
+    if completion is not None:
+        require(destination == "all" and not (prepare_run_id or prepare_run_attempt or release_tag),
+                "automatic publication has no selectors and uses destination all")
+        identity, workflow_id = completion_identity(repo, completion)
+        prepare_run_id, prepare_run_attempt = identity["prepare_run_id"], identity["prepare_run_attempt"]
+    else:
+        identity, workflow_id = None, None
+        require(not prepare_run_attempt or prepare_run_id, "prepare_run_attempt requires prepare_run_id")
     require(bool(prepare_run_id) != bool(release_tag),
-            "select exactly one prepare_run_id or release_tag")
+             "select exactly one prepare_run_id or release_tag")
     if prepare_run_id:
         require(destination in ("all", "github"),
                 "destination-only recovery requires release_tag")
-        require(re.fullmatch(r"[1-9][0-9]*", prepare_run_id), "invalid preparation run ID")
-        run = api(repo, f"actions/runs/{prepare_run_id}")
-        attempt = str(run["run_attempt"])
+        require(re.fullmatch(POSITIVE, prepare_run_id), "invalid preparation run ID")
+        attempt = prepare_run_attempt or str(api(repo, f"actions/runs/{prepare_run_id}")["run_attempt"])
         # Authenticate the run before downloading any candidate bytes.
-        identity = {
-            "prepare_run_id": prepare_run_id, "prepare_run_attempt": attempt,
-            "workflow_sha": run["head_sha"], "source_sha": run["head_sha"],
-        }
-        trusted_preparation(repo, identity, dispatch_sha)
-        artifact = candidate_artifact(repo, prepare_run_id, attempt, run["head_sha"])
+        identity = trusted_run(repo, prepare_run_id, attempt, dispatch_sha,
+                               expected=identity, workflow_id=workflow_id)
+        artifact = candidate_artifact(repo, prepare_run_id, attempt, identity["source_sha"])
         payload = artifact_payload(repo, artifact)
         extract_candidate_zip(payload, output)
         data = validate_files(output, repo)
@@ -331,7 +415,9 @@ def load(repo, destination, prepare_run_id, release_tag, output, dispatch_sha):
         require(data["tag"] == release_tag, "durable manifest tag mismatch")
         trusted_preparation(repo, data, dispatch_sha)
         require(tag_sha(repo, release_tag) == data["source_sha"], "release tag source mismatch")
-        require(set(data["files"]) | {MANIFEST} <= set(assets), "incomplete durable release assets")
+        required = set(data["files"]) | {MANIFEST}
+        require(required <= assets.keys() and (data["schema"] == 1 or required == assets.keys()),
+                "durable release asset inventory mismatch")
         # While the immutable Actions artifact exists, bind durable manifest
         # bytes back to it too. Expiration/deletion of the artifact is expected;
         # native release immutability plus successful original run identity
@@ -352,12 +438,16 @@ def load(repo, destination, prepare_run_id, release_tag, output, dispatch_sha):
     return data
 
 
-def latest_guard(repo, data):
-    releases = [item for item in pages(repo, "releases")
-                if not item["draft"] and not item["prerelease"]
+def highest_published(entries):
+    releases = [item for item in entries
+                if item["draft"] is False and item["prerelease"] is False
                 and re.fullmatch(f"v{VERSION}", item["tag_name"])]
     require(releases, "no published stable release")
-    selected = max(releases, key=lambda item: version_tuple(item["tag_name"][1:]))
+    return max(releases, key=lambda item: version_tuple(item["tag_name"][1:]))
+
+
+def latest_guard(repo, data):
+    selected = highest_published(pages(repo, "releases"))
     require(selected["tag_name"] == data["tag"], "refusing downgrade/non-latest stable release")
     published_guard(repo, data)
 
@@ -367,54 +457,137 @@ def version_tuple(version):
     return tuple(map(int, version.split(".")))
 
 
-def promote(repo, root, data):
-    require_immutable_settings(repo)
-    existing = tag_sha(repo, data["tag"])
-    require(existing in (None, data["source_sha"]), "existing tag points to different source")
-    # Never move the public latest pointer backwards, even with --latest=true.
-    for item in pages(repo, "releases"):
-        if not item["draft"] and not item["prerelease"] and re.fullmatch(f"v{VERSION}", item["tag_name"]):
-            require(version_tuple(item["tag_name"][1:]) <= version_tuple(data["version"]),
-                    "refusing GitHub release downgrade")
-    if existing is None:
-        api(repo, "git/refs", method="POST",
-            payload={"ref": f"refs/tags/{data['tag']}", "sha": data["source_sha"]})
-    require(tag_sha(repo, data["tag"]) == data["source_sha"], "tag source mismatch")
-    selected = release(repo, data["tag"])
-    if selected is None:
-        selected = api(repo, "releases", method="POST", payload={
-            "tag_name": data["tag"], "target_commitish": data["source_sha"],
-            "name": f"Release {data['tag']}", "draft": True, "prerelease": False,
-            "body": (root / "release-notes.md").read_text(),
-        })
-    require(type(selected.get("draft")) is bool and selected.get("prerelease") is False,
-            "existing release must have a boolean draft state and not be a prerelease")
-    if not selected["draft"]:
-        require_published_immutable(selected)
-    assets = release_assets(repo, selected["id"])
-    expected = dict(data["files"], **{MANIFEST: sha256((root / MANIFEST).read_bytes())})
-    if not selected["draft"]:
-        require(set(expected) <= set(assets),
-                "immutable published release is missing expected assets; cannot upload locked assets")
-    for name, digest in expected.items():
-        if name in assets:
-            remote = binary(repo, f"releases/assets/{assets[name]['id']}")
-            require(sha256(remote) == digest, f"immutable release asset conflict: {name}")
+def check_promotion_base(repo, data, entries, draft):
+    baseline = highest_published(entries)["tag_name"]
+    require(version_tuple(baseline[1:]) < version_tuple(data["version"]),
+            "refusing GitHub release downgrade")
+    if data["schema"] == 2:
+        require(baseline == data["base_tag"] and tag_sha(repo, baseline) == data["base_sha"],
+                "highest published stable release differs from frozen base")
+        comparison = api(repo, f"compare/{data['base_sha']}...{data['source_sha']}")
+        require(comparison.get("status") == "ahead",
+                "candidate source must descend from the frozen base")
+
+    def ahead(tag):
+        return re.fullmatch(f"v{VERSION}", tag) and version_tuple(tag[1:]) > version_tuple(baseline[1:])
+
+    refs = {item["ref"].removeprefix("refs/tags/")
+            for item in pages(repo, "git/matching-refs/tags/v")}
+    pending = {tag for tag in refs if ahead(tag)}
+    pending |= {item["tag_name"] for item in entries if ahead(item["tag_name"])}
+    if draft is not None:
+        pending.discard(data["tag"])
+    require(not pending, f"unpublished stable refs or releases must be resolved: {', '.join(sorted(pending))}")
+
+
+def verify_assets(repo, assets, expected, *, complete, allow_unrelated=False):
+    require(allow_unrelated or assets.keys() <= expected.keys(), "unexpected release asset inventory")
+    if complete:
+        require(expected.keys() <= assets.keys(), "incomplete release asset inventory")
     for name in expected:
         if name not in assets:
-            command(["gh", "release", "upload", data["tag"], str(root / name), "--repo", repo])
+            continue
+        asset = assets[name]
+        require(asset.get("state") != "starter", f"unfinished release asset: {name}")
+        require(sha256(binary(repo, f"releases/assets/{asset['id']}")) == expected[name],
+                f"release asset checksum conflict: {name}")
+
+
+def empty_starter(asset):
+    return asset.get("state") == "starter" and type(asset.get("size")) is int and asset["size"] == 0
+
+
+def verify_draft(selected, data, claim):
+    require(selected.get("tag_name") == data["tag"] and selected.get("draft") is True
+            and selected.get("prerelease") is False and selected.get("immutable") is not True,
+            "incompatible release draft")
+    require(type(selected.get("id")) is int and selected["id"] > 0, "invalid release draft ID")
+    if data["schema"] == 2:
+        require(selected.get("body") == claim and selected.get("target_commitish") == data["source_sha"],
+                "conflicting release draft manifest claim or target")
+
+
+def promote(repo, root, data, *, published_only=False):
+    tag = data["tag"]
+    expected = dict(data["files"], **{MANIFEST: sha256((root / MANIFEST).read_bytes())})
+    tagged = release(repo, tag)
+    if tagged is not None and tagged.get("draft") is not True:
+        require_published_immutable(tagged)
+        require(tag_sha(repo, tag) == data["source_sha"], "published tag source mismatch")
+        verify_assets(repo, release_assets(repo, tagged["id"]), expected, complete=True,
+                      allow_unrelated=data["schema"] == 1)
+        return
+    require(not published_only, "release-tag recovery requires an existing published immutable release")
+    require_immutable_settings(repo)
+    notes = (root / "release-notes.md").read_text()
+    claim = f"<!-- h5v-release-manifest-sha256: {expected[MANIFEST]} -->"
+
+    # The tag lookup can miss a draft before its tag ref exists. List all
+    # releases as an authenticated writer so these claims cannot be bypassed.
+    entries = pages(repo, "releases")
+    matches = [item for item in entries if item["tag_name"] == tag]
+    require(len(matches) <= 1, "ambiguous release draft")
+    selected = matches[0] if matches else None
+    require(tagged is None or (selected is not None and tagged["id"] == selected["id"]),
+            "release draft lookup disagrees with release list")
+    existing = tag_sha(repo, tag)
+    require(existing in (None, data["source_sha"]), "existing tag points to different source")
+    require(existing is None or selected is not None, "orphan release tag has no matching draft claim")
+    check_promotion_base(repo, data, entries, selected)
+
+    if selected is None:
+        require(data["schema"] == 2, "cannot start a new promotion from schema 1")
+        # A digest tied to these exact manifest bytes is the first durable
+        # write. In particular, a same-source tag is not evidence of ownership.
+        selected = api(repo, "releases", method="POST", auth_env=PROMOTION_TOKEN, payload={
+            "tag_name": tag, "target_commitish": data["source_sha"],
+            "name": f"Release {tag}", "draft": True, "prerelease": False, "body": claim,
+        })
+    verify_draft(selected, data, claim)
     assets = release_assets(repo, selected["id"])
-    require(set(expected) <= set(assets), "release upload inventory incomplete")
-    for name, digest in expected.items():
-        require(sha256(binary(repo, f"releases/assets/{assets[name]['id']}")) == digest,
-                f"release asset verification failed: {name}")
-    require(tag_sha(repo, data["tag"]) == data["source_sha"], "tag changed during promotion")
-    if selected["draft"]:
-        require_immutable_settings(repo)
-        api(repo, f"releases/{selected['id']}", method="PATCH",
-            payload={"draft": False, "make_latest": "true"})
+    starters = {name: asset for name, asset in assets.items() if name in expected and empty_starter(asset)}
+    uploaded = {name: asset for name, asset in assets.items() if name not in starters}
+    if data["schema"] == 1:
+        require(existing == data["source_sha"], "legacy draft requires its original source tag")
+        require(MANIFEST in uploaded, "legacy draft requires its original uploaded manifest")
+        require(sha256(binary(repo, f"releases/assets/{uploaded[MANIFEST]['id']}")) == expected[MANIFEST],
+                "legacy draft manifest digest differs from original candidate")
+    verify_assets(repo, uploaded, expected, complete=False)
+    # An upload 502 can leave an empty placeholder. Never remove a
+    # finished asset, or anything outside the currently claimed draft.
+    for name, asset in starters.items():
+        current = api(repo, f"releases/{selected['id']}")
+        verify_draft(current, data, claim)
+        require(current["id"] == selected["id"], "release draft identity changed")
+        asset_id = asset.get("id")
+        require(type(asset_id) is int and asset_id > 0, "invalid starter asset ID")
+        endpoint = f"releases/assets/{asset_id}"
+        current_asset = api(repo, endpoint)
+        require(current_asset.get("id") == asset_id and current_asset.get("name") == name
+                and empty_starter(current_asset), f"release starter asset changed: {name}")
+        api(repo, endpoint, method="DELETE")
+
+    if existing is None:
+        api(repo, "git/refs", method="POST",
+            payload={"ref": f"refs/tags/{tag}", "sha": data["source_sha"]}, auth_env=PROMOTION_TOKEN)
+    require(tag_sha(repo, tag) == data["source_sha"], "tag source mismatch")
+    for name in expected:
+        if name not in uploaded:
+            command(["gh", "release", "upload", tag, str(root / name), "--repo", repo])
+    verify_assets(repo, release_assets(repo, selected["id"]), expected, complete=True)
+    require(tag_sha(repo, tag) == data["source_sha"], "tag changed during promotion")
+    # Disallow a stale/latest race before replacing the temporary claim.
+    entries = pages(repo, "releases")
+    matches = [item for item in entries if item["tag_name"] == tag]
+    require(len(matches) == 1 and matches[0]["id"] == selected["id"], "release draft identity changed")
+    verify_draft(matches[0], data, claim)
+    check_promotion_base(repo, data, entries, selected)
+    require_immutable_settings(repo)
+    api(repo, f"releases/{selected['id']}", method="PATCH",
+        payload={"draft": False, "make_latest": "true", "body": notes}, auth_env=PROMOTION_TOKEN)
     published = published_guard(repo, data)
-    require(published["id"] == selected["id"], "published release identity changed")
+    require(published["id"] == selected["id"] and published.get("body") == notes,
+            "published release identity or notes changed")
 
 
 def registry_checksum(crate, version):
@@ -467,7 +640,7 @@ def publish_crates(repo, root, data, work):
            if key not in (
                "CARGO_TOKEN", "CARGO_REGISTRY_TOKEN", "CARGO_REGISTRIES_CRATES_IO_TOKEN",
                "CARGO_REGISTRY_CREDENTIAL_PROVIDER", "CARGO_REGISTRIES_CRATES_IO_CREDENTIAL_PROVIDER",
-                "H5V_CARGO_APPROVAL", "GH_TOKEN", "GITHUB_TOKEN", "RELEASE_SETTINGS_READ_TOKEN",
+                "H5V_CARGO_APPROVAL", "GH_TOKEN", "GITHUB_TOKEN", SETTINGS_TOKEN, PROMOTION_TOKEN,
            )}
     env.update(H5V_RELEASE_VERSION=version, RUSTUP_TOOLCHAIN=TOOLCHAIN,
                CARGO_TARGET_DIR=str(target))
@@ -662,6 +835,18 @@ class DownloadLinks(HTMLParser):
             self.install_depth -= 1
 
 
+def stage_site_changelog(repo, root, data, checkout):
+    latest_guard(repo, data)
+    # Legacy immutable releases did not freeze a changelog. Preserve the
+    # historical trusted-checkout behavior for those releases only.
+    if data["schema"] == 2:
+        changelog = (root / CHANGELOG).read_bytes()
+        require(sha256(changelog) == data["files"][CHANGELOG], "frozen changelog checksum mismatch")
+        target = checkout / CHANGELOG
+        require(not target.is_symlink(), "trusted checkout changelog path is a symlink")
+        target.write_bytes(changelog)
+
+
 def check_site(repo, data, public):
     # Postpromotion integration gate: Oranda's real generated downloads table,
     # not all historical changelog/doc links. Prepromotion can only check structure.
@@ -687,34 +872,50 @@ def check_site(repo, data, public):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("load", "github", "crates", "manifests", "aur", "site"))
+    parser.add_argument("command", choices=("load", "github", "crates", "manifests", "aur", "site-inputs", "site"))
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--prepare-run-id", default="")
+    parser.add_argument("--prepare-run-attempt", default="")
     parser.add_argument("--release-tag", default="")
     parser.add_argument("--destination", choices=DESTINATIONS, default="all")
     parser.add_argument("--public", type=Path, default=Path("public"))
     args = parser.parse_args()
     try:
+        event = os.environ.get("GITHUB_EVENT_NAME")
         require(os.environ.get("GITHUB_REF") == "refs/heads/main"
-                and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch",
-                "publisher requires trusted workflow_dispatch on refs/heads/main")
+                and event in ("workflow_dispatch", "workflow_run"),
+                "publisher requires a trusted main dispatch or completion event on refs/heads/main")
         repo, dispatch_sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
         require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
                 and re.fullmatch(SHA, dispatch_sha), "invalid dispatch identity")
-        root = args.inputs.resolve()
+        root = args.inputs.absolute()
+        completion = (decode(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+                      if event == "workflow_run" else None)
+        require(event != "workflow_run" or isinstance(completion, dict), "invalid completion event payload")
         if args.command == "load":
-            data = load(repo, args.destination, args.prepare_run_id, args.release_tag, root, dispatch_sha)
+            data = load(repo, args.destination, args.prepare_run_id, args.release_tag, root, dispatch_sha,
+                        prepare_run_attempt=args.prepare_run_attempt, completion=completion)
             if os.environ.get("GITHUB_OUTPUT"):
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     for key in ("version", "tag", "source_sha", "workflow_sha", "prepare_run_id",
                                 "prepare_run_attempt"):
                         output.write(f"{key}={data[key]}\n")
+                    output.write(f"destination={args.destination}\n")
                     output.write(f"promote={'true' if args.destination in ('all', 'github') else 'false'}\n")
         else:
+            identity, workflow_id = completion_identity(repo, completion) if completion is not None else (None, None)
             data = validate_files(root, repo)
-            trusted_preparation(repo, data, dispatch_sha)
+            if identity is not None:
+                require(all(data[key] == value for key, value in identity.items()),
+                        "validated inputs differ from exact completion attempt")
+            trusted_run(repo, data["prepare_run_id"], data["prepare_run_attempt"], dispatch_sha,
+                        expected=data, workflow_id=workflow_id)
             if args.command == "github":
-                promote(repo, root, data)
+                require(not args.release_tag or (completion is None and args.release_tag == data["tag"]),
+                        "release-tag recovery selector mismatch")
+                promote(repo, root, data, published_only=bool(args.release_tag))
+            elif args.command == "site-inputs":
+                stage_site_changelog(repo, root, data, Path(__file__).resolve().parents[1])
             elif args.command == "site":
                 check_site(repo, data, args.public)
             else:
@@ -724,7 +925,7 @@ def main():
                     work = Path(directory).resolve()
                     {"crates": publish_crates, "manifests": publish_manifests,
                      "aur": publish_aur}[args.command](repo, root, data, work)
-    except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"publish_release: {error}\n")
 
 

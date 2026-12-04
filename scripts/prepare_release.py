@@ -25,6 +25,9 @@ TARGETS = {
     "x86_64-pc-windows-msvc": ("zip", "h5v.exe"),
 }
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+STABLE_TAG = re.compile(f"^v{VERSION.pattern}$")
+SHA = re.compile(r"[0-9a-f]{40}")
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
 def require(condition, message):
@@ -34,6 +37,18 @@ def require(condition, message):
 
 def version_ok(version):
     require(isinstance(version, str) and VERSION.fullmatch(version), "expected stable X.Y.Z")
+
+
+def version_tuple(version):
+    version_ok(version)
+    return tuple(map(int, version.split(".")))
+
+
+def base_ok(version, base_tag, base_sha, source_sha):
+    require(isinstance(base_tag, str) and STABLE_TAG.fullmatch(base_tag), "expected stable base tag")
+    require(isinstance(base_sha, str) and SHA.fullmatch(base_sha), "expected full base commit SHA")
+    require(base_sha != source_sha, "source must advance the base commit")
+    require(version_tuple(version) > version_tuple(base_tag[1:]), "version must advance the stable base")
 
 
 def digest(path):
@@ -133,8 +148,89 @@ def source_contents(archive_path, version):
             require(len(matches) == 1 and matches[0]["version"] == version, "lock version mismatch")
 
 
+def git_read(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+def published_base(repository):
+    require(REPOSITORY.fullmatch(repository), "bad repository")
+    pages = json.loads(subprocess.check_output(
+        ["gh", "api", "--method", "GET", "--paginate", "--slurp",
+         f"repos/{repository}/releases?per_page=100"],
+        text=True,
+    ))
+    tags = [release["tag_name"] for page in pages for release in page
+            if release["draft"] is False and release["prerelease"] is False
+            and STABLE_TAG.fullmatch(release["tag_name"])]
+    require(tags, "no published stable GitHub release to use as the baseline")
+    return max(tags, key=lambda tag: version_tuple(tag[1:]))
+
+
+def derive_release(repo, source_sha, repository, cliff, output):
+    require(SHA.fullmatch(source_sha), "expected full source commit SHA")
+    require(git_read(repo, "rev-parse", "HEAD^{commit}") == source_sha,
+            "checked-out commit does not match the exact source SHA")
+    tags = [tag for tag in git_read(repo, "tag", "--merged", source_sha).splitlines()
+            if STABLE_TAG.fullmatch(tag)]
+    require(tags, "no merged stable vX.Y.Z tag to use as the baseline")
+    base_tag = max(tags, key=lambda tag: version_tuple(tag[1:]))
+    base_sha = git_read(repo, "rev-parse", f"refs/tags/{base_tag}^{{commit}}")
+    require(SHA.fullmatch(base_sha), f"could not peel {base_tag} to a commit")
+    published = published_base(repository)
+    require(base_tag == published,
+            f"highest merged stable tag {base_tag} is not the latest published stable release "
+            f"({published}); finish promotion or dispatch from current main")
+
+    def run_cliff(*args):
+        return subprocess.check_output(
+            [str(cliff), "--config", str(repo / "cliff.toml"), "--offline", "--no-exec",
+             "--use-branch-tags", "--tag-pattern", STABLE_TAG.pattern, *args],
+            cwd=repo, text=True,
+        )
+
+    # An explicit range (without --unreleased, which selects its own range)
+    # tells Cliff exactly which commits are eligible for the next release.
+    ranged = json.loads(run_cliff("--context", f"{base_sha}..{source_sha}"))
+    require(len(ranged) == 1 and ranged[0]["version"] is None,
+            f"git-cliff did not isolate the unreleased range after {base_tag}")
+    release = ranged[0]
+    require(release["commits"], f"no eligible Conventional Commits after {base_tag}")
+    previous = release["previous"] or {}
+    require(previous.get("version") == base_tag and previous.get("commit_id") == base_sha,
+            f"git-cliff baseline does not match {base_tag} at {base_sha}")
+    require(release["commit_id"] == source_sha, "git-cliff source SHA mismatch")
+    history = json.loads(run_cliff("--context", source_sha))
+    require(len(history) >= 2 and history[0]["version"] is None
+            and (history[1]["version"], history[1]["commit_id"]) == (base_tag, base_sha)
+            and [commit["id"] for commit in history[0]["commits"]]
+                == [commit["id"] for commit in release["commits"]],
+            f"git-cliff full changelog does not match the verified range after {base_tag}")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        context = Path(temporary) / "context.json"
+        context.write_text(json.dumps([release, *history[1:]]), encoding="utf-8")
+        bumped = json.loads(run_cliff("--from-context", str(context), "--bump", "--context"))
+        tag = bumped[0]["version"]
+        require(isinstance(tag, str) and STABLE_TAG.fullmatch(tag),
+                "git-cliff did not produce a stable vX.Y.Z tag")
+        version = tag[1:]
+        base_ok(version, base_tag, base_sha, source_sha)
+        existing = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
+                                  cwd=repo)
+        require(existing.returncode == 1, f"candidate tag {tag} already exists or tag lookup failed")
+
+        context.write_text(json.dumps(bumped), encoding="utf-8")
+        changelog = run_cliff("--from-context", str(context))
+        context.write_text(json.dumps(bumped[:1]), encoding="utf-8")
+        notes = run_cliff("--from-context", str(context), "--strip", "all")
+    require(changelog.strip() and notes.strip(), "git-cliff generated empty release Markdown")
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+    (output / "release-notes.md").write_text(notes, encoding="utf-8")
+    return dict(source_sha=source_sha, version=version, base_tag=base_tag, base_sha=base_sha)
+
+
 def export_source(args):
-    version_ok(args.version)
     repo = args.repo.resolve()
     source = args.source_dir.resolve()
     output = args.output_dir.resolve()
@@ -144,43 +240,25 @@ def export_source(args):
         "source directory must not have a Git repository ancestor",
     )
     require(not output.is_relative_to(source), "outputs must be outside frozen source")
-    require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha), "expected full source commit SHA")
-    actual = subprocess.check_output(
-        ["git", "rev-parse", args.source_sha + "^{commit}"], cwd=repo, text=True
-    ).strip()
-    require(actual == args.source_sha, "source identity mismatch")
-    existing = subprocess.run(
-        ["git", "show-ref", "--verify", "--quiet", f"refs/tags/v{args.version}"], cwd=repo
-    )
-    require(existing.returncode == 1, "tag already exists or tag lookup failed")
-    raw = subprocess.check_output(["git", "archive", "--format=tar", args.source_sha], cwd=repo)
     require(not source.exists(), "source destination already exists")
+    identity = derive_release(repo, args.source_sha, args.repository, args.cliff.resolve(), output)
+    version = identity["version"]
+    raw = subprocess.check_output(["git", "archive", "--format=tar", args.source_sha], cwd=repo)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         members = tar_members(archive)
         source.mkdir(parents=True)
         archive.extractall(source, members=members, filter="data")
     subprocess.run(
         [sys.executable, str(Path(__file__).with_name("stage_release.py")),
-         "--root", str(source), "--version", args.version],
+         "--root", str(source), "--version", version],
         check=True,
     )
-    output.mkdir(parents=True, exist_ok=False)
-    epoch = int(subprocess.check_output(
-        ["git", "show", "-s", "--format=%ct", args.source_sha], cwd=repo, text=True
-    ))
+    epoch = int(git_read(repo, "show", "-s", "--format=%ct", args.source_sha))
     write_tar(source, output / "release-source.tar.gz", mtime=epoch)
-    source_contents(output / "release-source.tar.gz", args.version)
-    tags = subprocess.check_output(
-        ["git", "tag", "--merged", args.source_sha, "--sort=-version:refname"], cwd=repo, text=True
-    ).splitlines()
-    previous = next((tag for tag in tags if tag.startswith("v") and VERSION.fullmatch(tag[1:])), None)
-    revision = f"{previous}..{args.source_sha}" if previous else args.source_sha
-    notes = subprocess.check_output(
-        ["git", "log", "--format=- %s (%h)", revision], cwd=repo, text=True
-    )
-    (output / "release-notes.md").write_text(
-        f"# h5v {args.version}\n\nSource: `{args.source_sha}`\n\n{notes}", encoding="utf-8"
-    )
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as handle:
+            for name, value in identity.items():
+                print(f"{name}={value}", file=handle)
 
 
 def smoke(binary, version):
@@ -238,7 +316,7 @@ def binary_names(version):
 def inventory(version):
     binaries = binary_names(version)
     return {
-        "release-source.tar.gz", "release-notes.md", "package-manager-assets.tar.gz",
+        "release-source.tar.gz", "release-notes.md", "CHANGELOG.md", "package-manager-assets.tar.gz",
         f"h5v-{version}.crate", f"h5v-macros-{version}.crate",
         *binaries, *(name + ".sha256" for name in binaries),
     }
@@ -291,16 +369,17 @@ def validate_manifest(directory):
     manifest = json.loads((directory / "release-manifest.json").read_text(encoding="utf-8"))
     require(set(manifest) == {
         "schema", "repository", "version", "tag", "source_sha", "workflow_sha",
-        "prepare_run_id", "prepare_run_attempt", "toolchain", "files",
+        "base_tag", "base_sha", "prepare_run_id", "prepare_run_attempt", "toolchain", "files",
     }, "manifest fields mismatch")
-    require(type(manifest["schema"]) is int and manifest["schema"] == 1, "unsupported schema")
+    require(type(manifest["schema"]) is int and manifest["schema"] == 2, "unsupported schema")
     version = manifest["version"]
     version_ok(version)
     require(manifest["tag"] == f"v{version}", "manifest tag/version mismatch")
     require(manifest["toolchain"] == TOOLCHAIN, "toolchain mismatch")
-    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", manifest["repository"]), "bad repository")
+    require(REPOSITORY.fullmatch(manifest["repository"]), "bad repository")
     for key in ("source_sha", "workflow_sha"):
-        require(re.fullmatch(r"[0-9a-f]{40}", manifest[key]), f"bad {key}")
+        require(SHA.fullmatch(manifest[key]), f"bad {key}")
+    base_ok(version, manifest["base_tag"], manifest["base_sha"], manifest["source_sha"])
     for key in ("prepare_run_id", "prepare_run_attempt"):
         require(isinstance(manifest[key], str) and re.fullmatch(r"[1-9][0-9]*", manifest[key]), f"bad {key}")
     files = manifest["files"]
@@ -320,7 +399,7 @@ def validate_manifest(directory):
 
 
 def assemble(args):
-    version_ok(args.version)
+    base_ok(args.version, args.base_tag, args.base_sha, args.source_sha)
     source = args.input_dir.resolve()
     output = args.output_dir.resolve()
     required = inventory(args.version) - {"package-manager-assets.tar.gz"}
@@ -340,8 +419,9 @@ def assemble(args):
         )
         write_tar(assets, output / "package-manager-assets.tar.gz")
     manifest = {
-        "schema": 1, "repository": args.repository, "version": args.version,
+        "schema": 2, "repository": args.repository, "version": args.version,
         "tag": f"v{args.version}", "source_sha": args.source_sha,
+        "base_tag": args.base_tag, "base_sha": args.base_sha,
         "workflow_sha": args.workflow_sha, "prepare_run_id": args.run_id,
         "prepare_run_attempt": args.run_attempt, "toolchain": TOOLCHAIN,
         "files": {name: digest(output / name) for name in sorted(inventory(args.version))},
@@ -358,7 +438,9 @@ def main():
     export = commands.add_parser("export")
     export.add_argument("--repo", type=Path, default=Path.cwd())
     export.add_argument("--source-sha", required=True)
-    export.add_argument("--version", required=True)
+    export.add_argument("--repository", required=True)
+    export.add_argument("--cliff", type=Path, required=True)
+    export.add_argument("--github-output", type=Path)
     export.add_argument("--source-dir", type=Path, required=True)
     export.add_argument("--output-dir", type=Path, required=True)
     extract = commands.add_parser("unpack")
@@ -377,7 +459,8 @@ def main():
     assembly = commands.add_parser("assemble")
     assembly.add_argument("--input-dir", type=Path, required=True)
     assembly.add_argument("--output-dir", type=Path, required=True)
-    for flag in ("version", "repository", "source-sha", "workflow-sha", "run-id", "run-attempt"):
+    for flag in ("version", "repository", "source-sha", "workflow-sha", "base-tag", "base-sha",
+                 "run-id", "run-attempt"):
         assembly.add_argument("--" + flag, required=True)
     validation = commands.add_parser("validate")
     validation.add_argument("directory", type=Path)

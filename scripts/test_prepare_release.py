@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import prepare_release as prepare
 
 VERSION = "1.2.3"
 SHA = "a" * 40
+BASE_TAG = "v1.2.2"
+BASE_SHA = "b" * 40
 
 
 def tar_bytes(files):
@@ -61,6 +64,7 @@ class PreparationTests(unittest.TestCase):
     def payload(self):
         (self.inputs / "release-source.tar.gz").write_bytes(tar_bytes(source_files(VERSION)))
         (self.inputs / "release-notes.md").write_text("candidate notes\n")
+        (self.inputs / "CHANGELOG.md").write_text("candidate notes and full history\n")
         for name in ("h5v", "h5v-macros"):
             document = f'[package]\nname = "{name}"\nversion = "{VERSION}"\n'
             if name == "h5v":
@@ -90,7 +94,8 @@ class PreparationTests(unittest.TestCase):
         output = self.root / "candidate"
         args = argparse.Namespace(
             version=VERSION, repository="owner/repo", input_dir=self.inputs,
-            output_dir=output, source_sha=SHA, workflow_sha="b" * 40,
+            output_dir=output, source_sha=SHA, workflow_sha="c" * 40,
+            base_tag=BASE_TAG, base_sha=BASE_SHA,
             run_id="123", run_attempt="2",
         )
         prepare.assemble(args)
@@ -99,7 +104,11 @@ class PreparationTests(unittest.TestCase):
     def test_complete_candidate_and_string_identity(self):
         output = self.assemble()
         manifest = prepare.validate_manifest(output)
+        self.assertEqual(manifest["schema"], 2)
         self.assertEqual(manifest["files"].keys(), prepare.inventory(VERSION))
+        self.assertEqual(manifest["base_tag"], BASE_TAG)
+        self.assertEqual(manifest["base_sha"], BASE_SHA)
+        self.assertEqual(manifest["files"]["CHANGELOG.md"], prepare.digest(output / "CHANGELOG.md"))
         self.assertEqual(manifest["prepare_run_id"], "123")
         self.assertEqual(manifest["prepare_run_attempt"], "2")
         self.assertEqual(manifest["toolchain"], "1.99.0")
@@ -112,7 +121,17 @@ class PreparationTests(unittest.TestCase):
         (self.inputs / prepare.binary_names(VERSION)[0]).unlink()
         with self.assertRaisesRegex(ValueError, "inventory"):
             prepare.assemble(argparse.Namespace(
-                version=VERSION, input_dir=self.inputs, output_dir=self.root / "output"
+                version=VERSION, source_sha=SHA, base_tag=BASE_TAG, base_sha=BASE_SHA,
+                input_dir=self.inputs, output_dir=self.root / "output",
+            ))
+
+    def test_missing_frozen_changelog_rejected(self):
+        self.payload()
+        (self.inputs / "CHANGELOG.md").unlink()
+        with self.assertRaisesRegex(ValueError, "intermediate inventory"):
+            prepare.assemble(argparse.Namespace(
+                version=VERSION, source_sha=SHA, base_tag=BASE_TAG, base_sha=BASE_SHA,
+                input_dir=self.inputs, output_dir=self.root / "output",
             ))
 
     def test_manifest_tamper_inventory_and_identity_rejected(self):
@@ -120,9 +139,11 @@ class PreparationTests(unittest.TestCase):
         path = output / "release-manifest.json"
         original = json.loads(path.read_text())
         changes = [
-            ("schema", True), ("tag", "v9.9.9"), ("version", "01.2.3"),
+            ("schema", True), ("schema", 1), ("tag", "v9.9.9"), ("version", "01.2.3"),
             ("toolchain", "stable"), ("prepare_run_id", 123),
             ("source_sha", "short"), ("files", {"../escape": "a" * 64}),
+            ("base_tag", "v1.2.1-rc.1"), ("base_tag", "v1.2.3"), ("base_tag", "v1.2.4"),
+            ("base_sha", SHA), ("base_sha", "short"),
         ]
         for key, value in changes:
             with self.subTest(key=key):
@@ -131,9 +152,14 @@ class PreparationTests(unittest.TestCase):
                 with self.assertRaises((ValueError, TypeError)):
                     prepare.validate_manifest(output)
         path.write_text(json.dumps(original))
-        (output / "release-notes.md").write_text("tampered")
-        with self.assertRaisesRegex(ValueError, "checksum"):
-            prepare.validate_manifest(output)
+        for name in ("release-notes.md", "CHANGELOG.md"):
+            with self.subTest(name=name):
+                doc = output / name
+                initial = doc.read_bytes()
+                doc.write_text("tampered")
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    prepare.validate_manifest(output)
+                doc.write_bytes(initial)
 
     def test_sidecar_checks_actual_bytes_and_filename(self):
         path = self.inputs / "asset"
@@ -235,36 +261,166 @@ class PreparationTests(unittest.TestCase):
     def test_export_stages_captured_tree_without_tag_or_commit(self):
         repo = self.root / "repo"
         repo.mkdir()
-        real_run = subprocess.run
+
         def capture(command, **kwargs):
             operation = command[1]
-            if operation == "rev-parse":
-                return SHA
             if operation == "archive":
+                self.assertEqual(command[-1], SHA)
                 return tar_bytes(source_files("0.1.0"))
             if operation == "show":
                 return "123"
-            if operation == "tag":
-                return "v0.9.0\n"
-            if operation == "log":
-                return "- example (abc)\n"
             self.fail(f"unexpected git read: {command}")
-        def run(command, **kwargs):
-            if command[0] == "git":
-                self.assertEqual(command[1:4], ["show-ref", "--verify", "--quiet"])
-                return subprocess.CompletedProcess(command, 1)
-            return real_run(command, **kwargs)
+
+        def derive(repo, sha, repository, cliff, output):
+            output.mkdir()
+            self.assertEqual(sha, SHA)
+            return dict(source_sha=sha, version=VERSION, base_tag=BASE_TAG, base_sha=BASE_SHA)
+
         args = argparse.Namespace(
             repo=repo, source_dir=self.root / "source", output_dir=self.root / "frozen",
-            source_sha=SHA, version=VERSION,
+            source_sha=SHA, repository="owner/repo", cliff=self.root / "git-cliff",
+            github_output=self.root / "outputs",
         )
         with patch.object(prepare.subprocess, "check_output", side_effect=capture), \
-             patch.object(prepare.subprocess, "run", side_effect=run):
+             patch.object(prepare, "derive_release", side_effect=derive):
             prepare.export_source(args)
         self.assertFalse((args.source_dir / ".git").exists())
         prepare.source_contents(args.output_dir / "release-source.tar.gz", VERSION)
-        self.assertIn(SHA, (args.output_dir / "release-notes.md").read_text())
+        self.assertEqual(dict(line.split("=", 1) for line in args.github_output.read_text().splitlines()), {
+            "source_sha": SHA, "version": VERSION, "base_tag": BASE_TAG, "base_sha": BASE_SHA,
+        })
         self.assertEqual(stat.S_IMODE((args.source_dir / "scripts/check.sh").stat().st_mode), 0o755)
+
+
+class DerivationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cliff = self.root / "git-cliff"
+        self.output = self.root / "frozen"
+        self.base = {"version": BASE_TAG, "commit_id": BASE_SHA, "commits": [{"id": BASE_SHA}]}
+        self.release = {"version": None, "commit_id": SHA, "commits": [{"id": SHA}],
+                        "previous": dict(self.base)}
+        self.history = [self.release, self.base]
+        self.next_tag = f"v{VERSION}"
+        self.cliff_calls = []
+        for target, value in [
+            ("check_output", self.capture), ("run", self.run_git),
+        ]:
+            patcher = patch.object(prepare.subprocess, target, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def capture(self, command, **kwargs):
+        if command[0] == "git":
+            return {
+                ("rev-parse", "HEAD^{commit}"): SHA,
+                ("tag", "--merged", SHA): "v1.2.1\nv1.2.02\nv1.2.10-rc.1\nv1.10.0+build\n"
+                                          "tool-v2.0.0\nv1.2.2\n",
+                ("rev-parse", f"refs/tags/{BASE_TAG}^{{commit}}"): BASE_SHA,
+            }[tuple(command[1:])]
+        prefix = [
+            str(self.cliff), "--config", str(self.root / "cliff.toml"), "--offline", "--no-exec",
+            "--use-branch-tags", "--tag-pattern", prepare.STABLE_TAG.pattern,
+        ]
+        self.assertEqual(command[:len(prefix)], prefix)
+        args = command[len(prefix):]
+        self.cliff_calls.append(args)
+        if args == ["--context", f"{BASE_SHA}..{SHA}"]:
+            return json.dumps([self.release])
+        if args == ["--context", SHA]:
+            return json.dumps(self.history)
+        self.assertEqual(args[0], "--from-context")
+        context = json.loads(Path(args[1]).read_text())
+        if args[2:] == ["--bump", "--context"]:
+            self.assertEqual(context, self.history)
+            context[0]["version"] = self.next_tag
+            return json.dumps(context)
+        self.assertEqual(context[0]["version"], self.next_tag)
+        return "".join(f"## [{entry['version']}]\n" for entry in context)
+
+    def run_git(self, command, **kwargs):
+        self.assertEqual(command, ["git", "show-ref", "--verify", "--quiet",
+                                   f"refs/tags/{self.next_tag}"])
+        return subprocess.CompletedProcess(command, 1)
+
+    def derive(self, published=BASE_TAG):
+        with patch.object(prepare, "published_base", return_value=published):
+            return prepare.derive_release(self.root, SHA, "owner/repo", self.cliff, self.output)
+
+    def test_freezes_one_bumped_range_and_full_changelog(self):
+        identity = self.derive()
+        self.assertEqual(identity, dict(source_sha=SHA, version=VERSION, base_tag=BASE_TAG, base_sha=BASE_SHA))
+        self.assertEqual(sum("--bump" in call for call in self.cliff_calls), 1)
+        self.assertEqual((self.output / "release-notes.md").read_text(), f"## [{self.next_tag}]\n")
+        self.assertEqual((self.output / "CHANGELOG.md").read_text(), f"## [{self.next_tag}]\n## [{BASE_TAG}]\n")
+
+    def test_no_eligible_commits_rejected_before_history_or_bump(self):
+        self.release["commits"] = []
+        with self.assertRaisesRegex(ValueError, "no eligible Conventional Commits"):
+            self.derive()
+        self.assertEqual(len(self.cliff_calls), 1)
+        self.assertFalse(self.output.exists())
+
+    def test_unpublished_merged_tag_is_rejected_before_cliff(self):
+        with self.assertRaisesRegex(ValueError, "finish promotion"):
+            self.derive(published="v1.2.1")
+        self.assertEqual(self.cliff_calls, [])
+
+    def test_cliff_base_or_history_disagreement_is_rejected(self):
+        self.release["previous"]["commit_id"] = "c" * 40
+        with self.assertRaisesRegex(ValueError, "baseline does not match"):
+            self.derive()
+        self.release["previous"]["commit_id"] = BASE_SHA
+        self.history[0] = dict(self.release, commits=[{"id": "c" * 40}])
+        with self.assertRaisesRegex(ValueError, "full changelog does not match"):
+            self.derive()
+
+    def test_candidate_tag_must_advance(self):
+        self.next_tag = BASE_TAG
+        with self.assertRaisesRegex(ValueError, "version must advance"):
+            self.derive()
+
+    def test_published_base_uses_numeric_stable_order_not_api_order(self):
+        def release(tag, *, draft=False, prerelease=False):
+            return dict(tag_name=tag, draft=draft, prerelease=prerelease)
+
+        pages = [[release("v1.2.3"), release("v9.0.0", draft=True), release("v2.0.0-rc.1")],
+                 [release("v1.10.0"), release("v8.0.0", prerelease=True), release("v01.10.0")]]
+        with patch.object(prepare.subprocess, "check_output", return_value=json.dumps(pages)) as command:
+            self.assertEqual(prepare.published_base("owner/repo"), "v1.10.0")
+        command.assert_called_once_with(
+            ["gh", "api", "--method", "GET", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100"],
+            text=True,
+        )
+
+
+class CliffFilterTests(unittest.TestCase):
+    def test_exact_automated_updates_are_ineligible_in_real_cliff(self):
+        cliff = shutil.which("git-cliff")
+        if cliff is None or subprocess.check_output([cliff, "--version"], text=True).strip() != "git-cliff 2.14.2":
+            self.skipTest("git-cliff 2.14.2 is not installed")
+        repo = Path(__file__).resolve().parents[1]
+        generated = "3086cba9c565846668bcdfffd11401122b96c5b8"
+        base = "189606c42ea0ab1a5621bcdf398bd59120c16328"
+        parent = subprocess.run(["git", "rev-parse", "--verify", generated + "^"], cwd=repo,
+                                capture_output=True, text=True)
+        if parent.returncode != 0 or parent.stdout.strip() != base:
+            self.skipTest("repository does not contain the original generated commit and its parent")
+
+        command = [cliff, "--config", str(repo / "cliff.toml"), "--offline", "--no-exec",
+                   "--use-branch-tags", "--tag-pattern", prepare.STABLE_TAG.pattern, "--context"]
+        current = "chore: update package manifests for v0.16.1"
+        for commit, eligible in [(None, 0), (current + "\n", 0), (current + " (manual)", 1),
+                                 (current + "\n\nManual body", 1)]:
+            with self.subTest(commit=commit):
+                extra = [] if commit is None else ["--with-commit", commit]
+                [entry] = json.loads(subprocess.check_output(
+                    [*command, *extra, f"{base}..{generated}"], cwd=repo, text=True,
+                ))
+                self.assertEqual(len(entry["commits"]), eligible)
+                self.assertNotIn(generated, [item["id"] for item in entry["commits"]])
 
 
 if __name__ == "__main__":

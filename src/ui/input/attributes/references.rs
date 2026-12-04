@@ -540,7 +540,7 @@ mod tests {
             .expect("select region");
         let attr = file
             .new_attr_builder()
-            .empty_as(&TypeDescriptor::Reference(Reference::Region))
+            .empty_as(TypeDescriptor::Reference(Reference::Region))
             .create("reference")
             .expect("create attr");
         sync(|| {
@@ -596,7 +596,7 @@ mod tests {
             let name = if is_region { "region" } else { "attribute" };
             let attr = file
                 .new_attr_builder()
-                .empty_as(&TypeDescriptor::Reference(Reference::Std))
+                .empty_as(TypeDescriptor::Reference(Reference::Std))
                 .create(name)
                 .expect("create reference attr");
             sync(|| {

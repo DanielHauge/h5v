@@ -2,21 +2,14 @@ name: Prepare release
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: Stable release version (X.Y.Z, no v prefix)
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: prepare-candidate-${{ github.ref }}-${{ inputs.version }}
-  cancel-in-progress: true
-
-env:
-  H5V_RELEASE_VERSION: ${{ inputs.version }}
+  group: prepare-candidate-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   source:
@@ -27,24 +20,36 @@ jobs:
     outputs:
       source_sha: ${{ steps.identity.outputs.source_sha }}
       version: ${{ steps.identity.outputs.version }}
+      base_tag: ${{ steps.identity.outputs.base_tag }}
+      base_sha: ${{ steps.identity.outputs.base_sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Export exact commit and freeze versioned gitless source
+      - name: Install checksum-pinned git-cliff
+        run: |
+          tools="$RUNNER_TEMP/release-tools"
+          mkdir -p "$tools"
+          cd "$tools"
+          archive=git-cliff-2.14.2-x86_64-unknown-linux-gnu.tar.gz
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --connect-timeout 15 --max-time 120 \
+            "https://github.com/orhun/git-cliff/releases/download/v2.14.2/$archive" -o "$archive"
+          echo "24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4  $archive" | sha256sum --check
+          tar -xzf "$archive" git-cliff-2.14.2/git-cliff
+      - name: Derive release and freeze exact source and changelog
         id: identity
         env:
           SOURCE_SHA: ${{ github.sha }}
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -B scripts/prepare_release.py export \
             --repo "$GITHUB_WORKSPACE" --source-sha "$SOURCE_SHA" \
-            --version "$VERSION" --source-dir "$RUNNER_TEMP/source" \
-            --output-dir "$RUNNER_TEMP/frozen"
-          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            --repository "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT" \
+            --cliff "$RUNNER_TEMP/release-tools/git-cliff-2.14.2/git-cliff" \
+            --source-dir "$RUNNER_TEMP/source" --output-dir "$RUNNER_TEMP/frozen"
       - uses: actions/upload-artifact@v4
         with:
           name: prepare-source-${{ github.run_id }}-${{ github.run_attempt }}
@@ -57,6 +62,8 @@ jobs:
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      H5V_RELEASE_VERSION: ${{ needs.source.outputs.version }}
     strategy:
       fail-fast: true
       matrix:
@@ -109,10 +116,12 @@ jobs:
     uses: ./.github/workflows/installers.yml
 
   site:
-    # Structural validation uses captured main/docs and existing public releases.
+    # Use the captured source/docs and the same changelog as the candidate.
     # A candidate's public release links can only be checked after promotion.
     needs: source
     uses: ./.github/workflows/web.yml
+    with:
+      changelog_artifact: prepare-source-${{ github.run_id }}-${{ github.run_attempt }}
 
   binaries:
     name: Candidate / ${{ matrix.target }}
@@ -135,6 +144,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BIN_NAME: ${{ matrix.binary }}
+      H5V_RELEASE_VERSION: ${{ needs.source.outputs.version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -277,11 +287,14 @@ jobs:
           SOURCE_SHA: ${{ needs.source.outputs.source_sha }}
           WORKFLOW_SHA: ${{ github.sha }}
           VERSION: ${{ needs.source.outputs.version }}
+          BASE_TAG: ${{ needs.source.outputs.base_tag }}
+          BASE_SHA: ${{ needs.source.outputs.base_sha }}
         run: |
           python3 -B scripts/prepare_release.py assemble \
             --input-dir "$RUNNER_TEMP/intermediates" --output-dir "$RUNNER_TEMP/candidate" \
             --repository "$GITHUB_REPOSITORY" --version "$VERSION" \
             --source-sha "$SOURCE_SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --base-tag "$BASE_TAG" --base-sha "$BASE_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
       - id: identity
         run: echo "artifact=release-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
