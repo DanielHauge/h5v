@@ -334,7 +334,9 @@ mod tests {
     #[test]
     fn detects_scalar_varlen_image_metadata() {
         let _guard = crate::test_support::hdf5_test_guard();
-        let file = File::create("typedesc-vlen-image-metadata.h5").expect("create file");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file =
+            File::create(temp.path().join("typedesc-vlen-image-metadata.h5")).expect("create file");
         let dataset = file
             .new_dataset::<u8>()
             .shape([1])
@@ -359,7 +361,6 @@ mod tests {
         ));
         drop(dataset);
         file.close().expect("close file");
-        std::fs::remove_file("typedesc-vlen-image-metadata.h5").expect("remove file");
     }
 
     #[test]

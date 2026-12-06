@@ -36,7 +36,7 @@ class InstallerTests(unittest.TestCase):
             if command:
                 (self.tools / name).symlink_to(command)
         self.env = dict(os.environ, HOME=str(self.home), SHELL="/bin/bash",
-                        PATH=str(self.tools), TMPDIR=str(self.root))
+                        PATH=str(self.tools), TMPDIR=str(self.root), FAKE_OS="Linux", PS_FAIL="0")
         for name in ("H5V_INSTALL_DIR", "H5V_REPO", "ZDOTDIR", "LOCALAPPDATA",
                      "USERPROFILE"):
             self.env.pop(name, None)

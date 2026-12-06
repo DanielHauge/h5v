@@ -29,8 +29,15 @@ pub struct RegistrySnapshot {
     pub(crate) mchart_function_lookup: BTreeMap<String, MchartFunctionHandle>,
 }
 
+#[cfg(not(test))]
 static REGISTRY_SNAPSHOT: LazyLock<RwLock<RegistrySnapshot>> =
     LazyLock::new(|| RwLock::new(RegistrySnapshot::empty()));
+
+// Unit tests can use built-ins without overwriting a snapshot installed by another test.
+#[cfg(test)]
+static REGISTRY_SNAPSHOT: LazyLock<RwLock<RegistrySnapshot>> = LazyLock::new(|| {
+    RwLock::new(super::seed::builtin_registry_snapshot().expect("build builtin registry snapshot"))
+});
 
 impl RegistrySnapshot {
     pub(crate) fn new(parts: RegistrySnapshotParts) -> Self {
@@ -49,6 +56,7 @@ impl RegistrySnapshot {
         }
     }
 
+    #[cfg(not(test))]
     pub(crate) fn empty() -> Self {
         Self::new(RegistrySnapshotParts::default())
     }

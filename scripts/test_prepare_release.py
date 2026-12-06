@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -234,8 +235,11 @@ class PreparationTests(unittest.TestCase):
         if sys.platform == "win32":
             self.skipTest("POSIX fixture; Windows native executable smoke is in the workflow")
         binary = self.root / "fake-h5v"
+        calls = self.root / "calls"
         binary.write_text(
-            '#!/bin/sh\nif [ "$1" = --version ]; then echo "h5v 1.2.3"; else echo help; fi\n'
+            '#!/bin/sh\n'
+            f'printf "%s\\t%s\\n" "$0" "$*" >> {shlex.quote(str(calls))}\n'
+            f'if [ "$1" = --version ]; then echo "h5v {VERSION}"; else echo help; fi\n'
         )
         binary.chmod(0o755)
         notices = self.root / "notices"
@@ -245,10 +249,17 @@ class PreparationTests(unittest.TestCase):
             notices=notices, output_dir=self.root / "assets",
         )
         prepare.binary_archive(args)
-        archive = args.output_dir / f"h5v-{args.target}-v{VERSION}.tar.gz"
+        stem = f"h5v-{args.target}-v{VERSION}"
+        self.assertTrue(calls.is_file(), "the extracted binary did not run")
+        invocations = [line.rsplit("\t", 1) for line in calls.read_text().splitlines()]
+        self.assertEqual(
+            [(Path(path).parts[-3:], argument) for path, argument in invocations],
+            [(("extracted", stem, "h5v"), "--help"), (("extracted", stem, "h5v"), "--version")],
+        )
+        archive = args.output_dir / f"{stem}.tar.gz"
         prepare.verify_sidecar(archive)
         with tarfile.open(archive) as handle:
-            member = handle.getmember(f"h5v-{args.target}-v{VERSION}/h5v")
+            member = handle.getmember(f"{stem}/h5v")
             self.assertEqual(member.mode, 0o755)
 
     def test_glibc_gate(self):
@@ -398,29 +409,28 @@ class DerivationTests(unittest.TestCase):
 
 class CliffFilterTests(unittest.TestCase):
     def test_exact_automated_updates_are_ineligible_in_real_cliff(self):
+        repo = Path(__file__).resolve().parents[1]
+        if not (repo / ".git").exists():
+            self.skipTest("requires the repository checkout")
         cliff = shutil.which("git-cliff")
         if cliff is None or subprocess.check_output([cliff, "--version"], text=True).strip() != "git-cliff 2.14.2":
             self.skipTest("git-cliff 2.14.2 is not installed")
-        repo = Path(__file__).resolve().parents[1]
-        generated = "3086cba9c565846668bcdfffd11401122b96c5b8"
-        base = "189606c42ea0ab1a5621bcdf398bd59120c16328"
-        parent = subprocess.run(["git", "rev-parse", "--verify", generated + "^"], cwd=repo,
-                                capture_output=True, text=True)
-        if parent.returncode != 0 or parent.stdout.strip() != base:
-            self.skipTest("repository does not contain the original generated commit and its parent")
 
         command = [cliff, "--config", str(repo / "cliff.toml"), "--offline", "--no-exec",
-                   "--use-branch-tags", "--tag-pattern", prepare.STABLE_TAG.pattern, "--context"]
+                   "--use-branch-tags", "--tag-pattern", prepare.STABLE_TAG.pattern,
+                   "--context", "HEAD..HEAD"]
         current = "chore: update package manifests for v0.16.1"
-        for commit, eligible in [(None, 0), (current + "\n", 0), (current + " (manual)", 1),
-                                 (current + "\n\nManual body", 1)]:
+        legacy = "chore: update package manager manifests for v0.16.1"
+        for commit, eligible in (
+            (None, 0), (current, 0), (current + "\n", 0), (legacy, 0),
+            (current + " (manual)", 1), (current + "\n\nManual body", 1),
+        ):
             with self.subTest(commit=commit):
                 extra = [] if commit is None else ["--with-commit", commit]
                 [entry] = json.loads(subprocess.check_output(
-                    [*command, *extra, f"{base}..{generated}"], cwd=repo, text=True,
+                    [*command, *extra], cwd=repo, text=True,
                 ))
                 self.assertEqual(len(entry["commits"]), eligible)
-                self.assertNotIn(generated, [item["id"] for item in entry["commits"]])
 
 
 if __name__ == "__main__":

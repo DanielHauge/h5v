@@ -303,18 +303,20 @@ class IdentityTests(Fixture):
                 p.validate_manifest(legacy, REPO)
 
     def test_expired_ambiguous_wrong_attempt_digest_artifact_rejected(self):
-        artifact = {"id": 77, "name": "release-candidate-123-2", "expired": False,
-                    "digest": f"sha256:{p.sha256(self.zip())}", "workflow_run": {
-                        "id": 123, "head_sha": SOURCE, "head_branch": "main"}}
-        for records in (
-            [], [dict(artifact, expired=True)], [artifact, artifact],
-            [dict(artifact, name="release-candidate-123-1")],
-            [dict(artifact, workflow_run={"id": 999})],
-            [dict(artifact, digest="sha256:" + "0" * 64)],
+        payload = self.zip()
+        artifact = self.artifact(payload)
+        for records, error in (
+            ([], "candidate artifact absent or ambiguous"),
+            ([dict(artifact, expired=True)], "candidate artifact expired"),
+            ([artifact, artifact], "candidate artifact absent or ambiguous"),
+            ([dict(artifact, name="release-candidate-123-1")], "candidate artifact absent or ambiguous"),
+            ([dict(artifact, workflow_run={"id": 999})], "artifact provenance mismatch"),
+            ([dict(artifact, digest="sha256:" + "0" * 64)], "artifact download digest mismatch"),
         ):
-            with patch.object(p, "api", side_effect=self.trusted_api), \
+            with self.subTest(records=records), patch.object(p, "api", side_effect=self.trusted_api), \
                     patch.object(p, "pages", return_value=records), \
-                    patch.object(p, "binary", return_value=self.zip()), self.assertRaises(ValueError):
+                    patch.object(p, "binary", return_value=payload), \
+                    self.assertRaisesRegex(ValueError, rf"\A{error}\Z"):
                 p.load(REPO, "all", "123", "", self.work / "out", DISPATCH)
 
     def test_wrong_dispatch_ref_rejected(self):
@@ -343,15 +345,22 @@ class ArchiveTests(Fixture):
                     p.safe_extract(path, Path(directory) / "out")
 
     def test_zip_traversal_directory_duplicate_and_symlink_rejected(self):
-        for name, mode in (("../escape", 0o100644), ("dir/file", 0o100644),
-                           ("link", 0o120777), ("dir/", 0o40755)):
-            stream = io.BytesIO()
-            with zipfile.ZipFile(stream, "w") as archive:
-                entry = zipfile.ZipInfo(name)
-                entry.external_attr = mode << 16
-                archive.writestr(entry, "data")
-            with tempfile.TemporaryDirectory(dir=self.work) as directory, self.assertRaises(ValueError):
-                p.extract_candidate_zip(stream.getvalue(), Path(directory) / "out")
+        for name, mode, duplicate in (("../escape", 0o100644, False), ("dir/file", 0o100644, False),
+                                      ("link", 0o120777, False), ("dir/", 0o40755, False),
+                                      ("duplicate", 0o100644, True)):
+            with self.subTest(name=name):
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w") as archive:
+                    entry = zipfile.ZipInfo(name)
+                    entry.external_attr = mode << 16
+                    archive.writestr(entry, "data")
+                    if duplicate:
+                        with self.assertWarnsRegex(UserWarning, "Duplicate name"):
+                            archive.writestr(name, "other data")
+                with tempfile.TemporaryDirectory(dir=self.work) as directory, self.assertRaisesRegex(
+                    ValueError, rf"\Aunsafe candidate zip member: {re.escape(name)}\Z"
+                ):
+                    p.extract_candidate_zip(stream.getvalue(), Path(directory) / "out")
 
 
 class PromotionTests(Fixture):
@@ -1378,8 +1387,16 @@ class SiteAndWorkflowTests(Fixture):
         ):
             self.assertIn(gate, jobs["load"])
         for name, job in jobs.items():
-            self.assertIn("ref: ${{ github.sha }}", job)
-            self.assertIn("persist-credentials: false", job)
+            checkout_inputs = re.findall(
+                r"(?m)^      - uses: actions/checkout@[^\n]+\n"
+                r"^        with:[ \t]*(?:#[^\n]*)?\n((?:^          [^\n]*\n)+)", job
+            )
+            self.assertEqual(len(checkout_inputs), 1, name)
+            for key, value in (("ref", "${{ github.sha }}"), ("persist-credentials", "false")):
+                actual = re.findall(
+                    rf"(?m)^          {key}:[ \t]*(.*?)(?:[ \t]+#[^\n]*)?[ \t]*$", checkout_inputs[0]
+                )
+                self.assertEqual(actual, [value], name)
             self.assertNotIn("github.event.workflow_run.head_sha", job)
             if name != "github":
                 self.assertNotIn("RELEASE_PROMOTION_TOKEN", job)
@@ -1391,7 +1408,19 @@ class SiteAndWorkflowTests(Fixture):
             self.assertIn("environment: release", job)
         for name in ("crates", "manifests", "aur", "site"):
             job = jobs[name]
-            self.assertIn("needs: [load, github]", job)
+            needs = re.findall(r"(?ms)^    needs:([^\n]*)\n(.*?)(?=^    [\w-]+:|\Z)", job)
+            self.assertEqual(len(needs), 1, name)
+            flow, block = needs[0]
+            lines = [
+                line for raw in (flow, *block.splitlines())
+                if (line := re.split(r"(?:^|[ \t]+)#", raw, maxsplit=1)[0].strip())
+            ]
+            if len(lines) == 1 and lines[0].startswith("[") and lines[0].endswith("]"):
+                dependencies = lines[0][1:-1].rstrip().removesuffix(",").split(",")
+            else:
+                self.assertTrue(all(line.startswith("- ") for line in lines), name)
+                dependencies = [line[2:] for line in lines]
+            self.assertCountEqual([item.strip() for item in dependencies], ["load", "github"], name)
             self.assertIn("always()", job)
             self.assertIn("needs.github.result == 'skipped'", job)
             self.assertIn("needs.load.outputs.promote == 'false'", job)

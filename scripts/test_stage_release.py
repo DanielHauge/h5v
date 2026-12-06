@@ -202,7 +202,7 @@ class StageReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         before = self.snapshot()
         result = subprocess.run(
-            ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"],
+            ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
             cwd=self.root, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -239,6 +239,10 @@ impl Build {
     def run_build(self, version=None, manifest_dir=None):
         environment = dict(os.environ)
         environment.pop("H5V_RELEASE_VERSION", None)
+        if manifest_dir is None:
+            # An explicit missing gitdir also blocks discovery through parent directories.
+            environment["GIT_DIR"] = str(self.root / ".git")
+            environment.pop("GIT_WORK_TREE", None)
         environment.update(
             CARGO_MANIFEST_DIR=str(manifest_dir or self.root),
             CARGO_PKG_VERSION="0.1.0",

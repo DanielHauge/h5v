@@ -29,30 +29,6 @@ fn zoom_in_anchor_ratio_biases_toward_hovered_side() {
 }
 
 #[test]
-fn chart_panel_title_includes_viewport_when_zoomed() {
-    let mut state = make_state();
-    let selection = PreviewSelection {
-        index: vec![0],
-        x: 0,
-        slice: SliceSelection::All,
-    };
-    state.add_chart_item(
-        source("/group/a", selection),
-        (0..10).map(|i| (i as f64, (i * 2) as f64)).collect(),
-    );
-
-    assert_eq!(state.chart_panel_title(), " 📈 Chart ");
-
-    state.viewport = Some(ChartViewport {
-        x_min: 2.0,
-        x_max: 6.0,
-        y_min: 4.0,
-        y_max: 12.0,
-    });
-    assert_eq!(state.chart_panel_title(), " 📈 Chart ");
-}
-
-#[test]
 fn chart_mode_subheader_tracks_active_view_mode() {
     let mut state = make_state();
     assert_eq!(

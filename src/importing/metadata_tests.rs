@@ -7,9 +7,10 @@ use crate::h5f::{
 };
 
 use super::{
-    readers::read_parquet_file, resolve_cli_inputs, tests::write_test_parquet_with_metadata,
-    IMPORT_SCHEMA_ATTR, IMPORT_SCHEMA_VERSION, METADATA_ENCODING_ATTR, METADATA_VALUE_PRESENT_ATTR,
-    ORIGINAL_NAME_ATTR, ORIGINAL_NAME_ENCODING_ATTR,
+    readers::read_parquet_file, resolve_cli_inputs_with_cache_root,
+    tests::write_test_parquet_with_metadata, IMPORT_SCHEMA_ATTR, IMPORT_SCHEMA_VERSION,
+    METADATA_ENCODING_ATTR, METADATA_VALUE_PRESENT_ATTR, ORIGINAL_NAME_ATTR,
+    ORIGINAL_NAME_ENCODING_ATTR,
 };
 
 fn text_attribute(dataset: &Dataset, name: &str) -> String {
@@ -65,7 +66,11 @@ fn parquet_metadata_documents_are_verbatim_scalar_text_with_preview_hints() {
         entries
     );
 
-    let resolved = resolve_cli_inputs(&[source.to_string_lossy().into_owned()]).expect("import");
+    let resolved = resolve_cli_inputs_with_cache_root(
+        &[source.to_string_lossy().into_owned()],
+        Some(temp.path()),
+    )
+    .expect("import");
     {
         let imported = File::open(&resolved[0].hdf5_path).expect("open import");
         let metadata = imported.group("metadata").expect("metadata group");
@@ -162,7 +167,11 @@ fn parquet_metadata_distinguishes_missing_empty_and_lossless_nul_values_and_keys
         entries
     );
 
-    let resolved = resolve_cli_inputs(&[source.to_string_lossy().into_owned()]).expect("import");
+    let resolved = resolve_cli_inputs_with_cache_root(
+        &[source.to_string_lossy().into_owned()],
+        Some(temp.path()),
+    )
+    .expect("import");
     let imported = File::open(&resolved[0].hdf5_path).expect("open import");
     let metadata = imported.group("metadata").expect("metadata group");
     assert_eq!(metadata_datasets(&metadata).len(), entries.len());
@@ -272,7 +281,11 @@ fn parquet_metadata_paths_escape_unsafe_keys_and_disambiguate_all_collisions() {
         entries
     );
 
-    let resolved = resolve_cli_inputs(&[source.to_string_lossy().into_owned()]).expect("import");
+    let resolved = resolve_cli_inputs_with_cache_root(
+        &[source.to_string_lossy().into_owned()],
+        Some(temp.path()),
+    )
+    .expect("import");
     let imported = File::open(&resolved[0].hdf5_path).expect("open import");
     let mut root_names = imported.member_names().expect("root names");
     root_names.sort();
@@ -378,8 +391,11 @@ fn linked_parquet_sources_keep_metadata_inside_each_source_group() {
         );
         inputs.push(source.to_string_lossy().into_owned());
     }
-    let resolved = resolve_cli_inputs(&inputs).expect("resolve sources");
-    let linked_path = crate::linking::link_resolved(&resolved).expect("link sources");
+    let resolved =
+        resolve_cli_inputs_with_cache_root(&inputs, Some(temp.path())).expect("resolve sources");
+    let linked_path = crate::linking::link_resolved_with_tmp_dir(&resolved, Some(temp.path()))
+        .expect("link sources");
+    assert!(std::path::Path::new(&linked_path).starts_with(temp.path()));
     let linked = File::open(&linked_path).expect("linked file");
     assert!(!linked.link_exists("metadata"));
     for name in ["first", "second"] {
@@ -406,6 +422,4 @@ fn linked_parquet_sources_keep_metadata_inside_each_source_group() {
             IMPORT_SCHEMA_VERSION
         );
     }
-    drop(linked);
-    std::fs::remove_file(linked_path).expect("remove linked file");
 }

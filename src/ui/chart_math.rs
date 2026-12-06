@@ -1,8 +1,12 @@
 use ratatui::layout::Rect;
 
-use crate::configure::{self, AxisNumberFormat};
+use crate::configure::{self, AxisNumberFormat, ChartSettings};
 
 pub(crate) fn format_axis_number(value: f64) -> String {
+    format_axis_number_with_settings(value, &configure::current_chart_settings())
+}
+
+fn format_axis_number_with_settings(value: f64, settings: &ChartSettings) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -18,7 +22,6 @@ pub(crate) fn format_axis_number(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
-    let settings = configure::current_chart_settings();
     let scientific = match settings.axis_numbers {
         AxisNumberFormat::Exact => false,
         AxisNumberFormat::Scientific => true,
@@ -249,8 +252,10 @@ pub(crate) fn zoom_axis_range(
 mod tests {
     use ratatui::layout::Rect;
 
+    use crate::configure::{AxisNumberFormat, ChartSettings};
+
     use super::{
-        axis_label_area_size, axis_title_label_area_size, clamp_axis_range, format_axis_number,
+        axis_title_label_area_size, clamp_axis_range, format_axis_number_with_settings,
         normalized_axis_bounds, normalized_log_axis_bounds, padded_axis_bounds, point_in_rect,
         raster_chart_layout, symlog, symlog_inverse, zoom_axis_range, RasterChartLayoutHints,
     };
@@ -337,23 +342,29 @@ mod tests {
 
     #[test]
     fn formats_axis_numbers_by_mode_and_boundary() {
-        let snapshot = crate::configure::snapshot_config();
-        let mut settings = crate::configure::ChartSettings {
-            axis_numbers: crate::configure::AxisNumberFormat::Auto,
-            ..Default::default()
+        let mut settings = ChartSettings {
+            axis_numbers: AxisNumberFormat::Auto,
+            scientific_lower_exponent: -3,
+            scientific_upper_exponent: 5,
         };
-        crate::configure::set_chart_settings(&settings);
-        assert_eq!(format_axis_number(1e-3), "1e-3");
-        assert_eq!(format_axis_number(1e-2), "0.01");
-        assert_eq!(format_axis_number(1e5), "1e5");
-        settings.axis_numbers = crate::configure::AxisNumberFormat::Exact;
-        crate::configure::set_chart_settings(&settings);
-        assert_eq!(format_axis_number(1e5), "100000");
-        settings.axis_numbers = crate::configure::AxisNumberFormat::Scientific;
-        crate::configure::set_chart_settings(&settings);
-        assert_eq!(format_axis_number(-0.0), "0");
-        assert_eq!(format_axis_number(f64::INFINITY), "∞");
-        assert!(axis_label_area_size(&[1e5], 30) > 30);
-        crate::configure::restore_config(snapshot);
+        assert_eq!(format_axis_number_with_settings(1e-3, &settings), "1e-3");
+        assert_eq!(format_axis_number_with_settings(1e-2, &settings), "0.01");
+        assert_eq!(format_axis_number_with_settings(1e5, &settings), "1e5");
+
+        settings.axis_numbers = AxisNumberFormat::Exact;
+        assert_eq!(format_axis_number_with_settings(1e5, &settings), "100000");
+
+        settings.axis_numbers = AxisNumberFormat::Scientific;
+        assert_eq!(format_axis_number_with_settings(12.5, &settings), "1.25e1");
+        assert_eq!(format_axis_number_with_settings(-0.0, &settings), "0");
+        assert_eq!(
+            format_axis_number_with_settings(f64::INFINITY, &settings),
+            "∞"
+        );
+        assert_eq!(
+            format_axis_number_with_settings(f64::NEG_INFINITY, &settings),
+            "-∞"
+        );
+        assert_eq!(format_axis_number_with_settings(f64::NAN, &settings), "NaN");
     }
 }

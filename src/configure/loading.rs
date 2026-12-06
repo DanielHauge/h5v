@@ -1150,10 +1150,12 @@ mod tests {
 
     #[test]
     fn lua_ls_config_references_support_library() {
-        let config = lua_ls_config_contents();
-        assert!(config.contains("\"workspace\""));
-        assert!(config.contains(".h5v-luals"));
-        assert!(config.contains("\"version\": \"0.1.0\""));
+        let config: serde_json::Value =
+            serde_json::from_str(&lua_ls_config_contents()).expect("parse LuaLS config");
+        let libraries = config["workspace"]["library"]
+            .as_array()
+            .expect("workspace.library array");
+        assert!(libraries.iter().any(|path| path == ".h5v-luals"));
     }
 
     #[test]

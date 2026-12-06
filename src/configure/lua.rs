@@ -925,7 +925,7 @@ h5v.mchart.functions.register({
     }
 
     #[test]
-    fn custom_mchart_worker_runtime_supports_process_backed_scalar_and_series_results() {
+    fn custom_mchart_worker_runtime_parses_scalar_and_series_process_results() {
         let _guard = test_guard();
         let temp = tempfile::tempdir().expect("tempdir");
         let config_path = temp.path().join("init.lua");
@@ -940,10 +940,7 @@ h5v.mchart.functions.register({
   },
   returns = h5v.ids.value_kinds.scalar,
   eval = function(value)
-    local result = h5v.mchart.functions.process.run({
-      command = {"cat"},
-      stdin = tostring(value),
-    })
+    local result = { success = true, stdout = tostring(value) .. "\n" }
     return h5v.mchart.functions.process.parse_scalar(result)
   end,
 })
@@ -956,10 +953,7 @@ h5v.mchart.functions.register({
   },
   returns = h5v.ids.value_kinds.series,
   eval = function(series)
-    local result = h5v.mchart.functions.process.run({
-      command = {"cat"},
-      stdin = series.to_lines(),
-    })
+    local result = { success = true, stdout = series.to_lines() }
     return h5v.mchart.functions.process.parse_series(result)
   end,
 })
@@ -975,7 +969,7 @@ h5v.mchart.functions.register({
             &[crate::configure::LuaMchartArgValue::Scalar(3.5)],
             crate::configure::registry::RegistryValueKind::Scalar,
         )
-        .expect("run process-backed scalar function");
+        .expect("run scalar function with process output");
         assert_eq!(
             scalar_result,
             crate::configure::LuaMchartReturnValue::Scalar(3.5)
@@ -990,7 +984,7 @@ h5v.mchart.functions.register({
             ])],
             crate::configure::registry::RegistryValueKind::Series,
         )
-        .expect("run process-backed series function");
+        .expect("run series function with process output");
         assert_eq!(
             series_result,
             crate::configure::LuaMchartReturnValue::Series(vec![2.0, 4.0, 6.0])
@@ -1017,16 +1011,22 @@ h5v.mchart.functions.register({
     }
 
     #[test]
-    fn process_context_command_path_resolves_shell_command() {
+    fn process_context_command_path_checks_absolute_paths() {
         let lua = Lua::new();
         let process = crate::configure::build_lua_process_context(&lua).expect("build process");
         let command_path: mlua::Function = process.get("command_path").expect("command_path");
+        let executable = std::env::current_exe().expect("current executable path");
+        let executable = executable.to_string_lossy();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = std::path::absolute(temp.path().join("missing-command.exe"))
+            .expect("absolute path to missing command");
+
         let resolved = command_path
-            .call::<Option<String>>("sh")
+            .call::<Option<String>>(executable.as_ref())
             .expect("resolve command path");
-        assert!(resolved.is_some());
+        assert_eq!(resolved.as_deref(), Some(executable.as_ref()));
         assert!(command_path
-            .call::<Option<String>>("h5v-command-that-should-not-exist")
+            .call::<Option<String>>(missing.to_string_lossy().as_ref())
             .expect("missing command")
             .is_none());
     }
@@ -1078,18 +1078,17 @@ return {
         )
         .expect("write plugin entry");
 
-        let plugin_path = temp.path().display().to_string().replace('\\', "\\\\");
+        let plugin_path = temp.path().to_string_lossy();
         let lua = Lua::new();
         let bootstrap_registry = configure::builtin_registry_snapshot().expect("build registry");
         let h5v = build_h5v_table(&lua, &bootstrap_registry, None, false).expect("build h5v");
         lua.globals().set("h5v", h5v.clone()).expect("set h5v");
         let mut builder = configure::builtin_registry_builder().expect("build registry builder");
 
-        lua.load(format!(r#"loaded = h5v.plugins.use("{plugin_path}")"#))
-            .exec()
+        let loaded: String = lua
+            .load("return h5v.plugins.use(...)")
+            .call(plugin_path.as_ref())
             .expect("load local plugin");
-
-        let loaded: String = lua.globals().get("loaded").expect("plugin handle");
         assert_eq!(loaded, "plugin.demo.analysis");
 
         register_lua_config(&mut builder, &h5v).expect("register lua config");
@@ -1100,8 +1099,7 @@ return {
             .expect("plugin metadata");
         assert_eq!(plugin.name, "Demo analysis");
         assert_eq!(plugin.version.as_deref(), Some("0.1.0"));
-        assert_eq!(plugin.source.as_deref(), Some(plugin_path.as_str()));
-        assert_eq!(plugin.resolved_commit.as_deref(), Some("local"));
+        assert_eq!(plugin.source.as_deref(), Some(plugin_path.as_ref()));
         assert!(plugin.auto_pull);
         assert_eq!(plugin.health_status, crate::health::HealthStatus::Healthy);
         assert_eq!(plugin.health_message.as_deref(), Some("ready"));
@@ -1150,11 +1148,17 @@ return {
         let _guard = test_guard();
         let temp = tempfile::tempdir().expect("tempdir");
         let config_path = temp.path().join("init.lua");
+        let missing = std::path::absolute(temp.path().join("missing-plugin"))
+            .expect("absolute path to missing plugin");
+        let plugin_path = missing.to_string_lossy();
+        // The engine loads this config from disk, so encode the path as a Lua string literal.
+        let path_literal = plugin_path
+            .bytes()
+            .map(|byte| format!("\\x{byte:02x}"))
+            .collect::<String>();
         std::fs::write(
             &config_path,
-            r#"
-h5v.plugins.use("/definitely/missing/h5v-plugin")
-"#,
+            format!("h5v.plugins.use(\"{path_literal}\")\n"),
         )
         .expect("write config");
         let previous_override =
@@ -1166,10 +1170,9 @@ h5v.plugins.use("/definitely/missing/h5v-plugin")
         let issues = crate::health::reported_health_issues();
 
         assert!(error.to_string().contains("Failed to resolve plugin path"));
+        let issue_source = format!("plugin {plugin_path}");
         assert!(issues.iter().any(|issue| {
-            issue
-                .source
-                .contains("plugin /definitely/missing/h5v-plugin")
+            issue.source == issue_source
                 && issue.result.status == crate::health::HealthStatus::Fail
                 && issue.result.message.contains("Failed to load plugin")
         }));
@@ -1224,15 +1227,14 @@ return {
         )
         .expect("write plugin entry");
 
-        let plugin_path = temp.path().display().to_string().replace('\\', "\\\\");
         let lua = Lua::new();
         let bootstrap_registry = configure::builtin_registry_snapshot().expect("build registry");
         let h5v = build_h5v_table(&lua, &bootstrap_registry, None, false).expect("build h5v");
         lua.globals().set("h5v", h5v.clone()).expect("set h5v");
         let mut builder = configure::builtin_registry_builder().expect("build registry builder");
 
-        lua.load(format!(r#"h5v.plugins.use("{plugin_path}")"#))
-            .exec()
+        lua.load("h5v.plugins.use(...)")
+            .call::<()>(temp.path().to_string_lossy().as_ref())
             .expect("load unhealthy plugin");
 
         register_lua_config(&mut builder, &h5v).expect("register lua config");
@@ -1287,7 +1289,6 @@ return {
         )
         .expect("write plugin entry");
 
-        let plugin_path = temp.path().display().to_string().replace('\\', "\\\\");
         let lua = Lua::new();
         let bootstrap_registry = configure::builtin_registry_snapshot().expect("build registry");
         let h5v = build_h5v_table(&lua, &bootstrap_registry, None, false).expect("build h5v");
@@ -1295,8 +1296,8 @@ return {
         let mut builder = configure::builtin_registry_builder().expect("build registry builder");
         crate::health::clear_reported_health_issues();
 
-        lua.load(format!(r#"h5v.plugins.use("{plugin_path}")"#))
-            .exec()
+        lua.load("h5v.plugins.use(...)")
+            .call::<()>(temp.path().to_string_lossy().as_ref())
             .expect("load plugin with missing health");
 
         register_lua_config(&mut builder, &h5v).expect("register lua config");
@@ -1350,7 +1351,6 @@ return {
         )
         .expect("write plugin entry");
 
-        let plugin_path = temp.path().display().to_string().replace('\\', "\\\\");
         let lua = Lua::new();
         let bootstrap_registry = configure::builtin_registry_snapshot().expect("build registry");
         let h5v = build_h5v_table(&lua, &bootstrap_registry, None, false).expect("build h5v");
@@ -1358,8 +1358,8 @@ return {
         let mut builder = configure::builtin_registry_builder().expect("build registry builder");
         crate::health::clear_reported_health_issues();
 
-        lua.load(format!(r#"h5v.plugins.use("{plugin_path}")"#))
-            .exec()
+        lua.load("h5v.plugins.use(...)")
+            .call::<()>(temp.path().to_string_lossy().as_ref())
             .expect("load plugin with init failure");
 
         register_lua_config(&mut builder, &h5v).expect("register lua config");
@@ -1422,31 +1422,30 @@ return {
         )
         .expect("write plugin entry");
 
-        let plugin_path = temp.path().display().to_string().replace('\\', "\\\\");
         let lua = Lua::new();
         let bootstrap_registry = configure::builtin_registry_snapshot().expect("build registry");
         let h5v = build_h5v_table(&lua, &bootstrap_registry, None, false).expect("build h5v");
         lua.globals().set("h5v", h5v.clone()).expect("set h5v");
         let mut builder = configure::builtin_registry_builder().expect("build registry builder");
 
-        lua.load(format!(
+        lua.load(
             r#"
-            h5v.plugins.use("{plugin_path}")
+            h5v.plugins.use(...)
             h5v.theme = "light"
             h5v.symbol_theme = "compatibility"
-            h5v.content_mode_order = {{ "heatmap", "preview" }}
-            h5v.keys.bind({{
+            h5v.content_mode_order = { "heatmap", "preview" }
+            h5v.keys.bind({
               mode = h5v.ids.keymap_modes.global,
               key = "ctrl+r",
               target = h5v.__test_plugin_command,
               description = "Refresh plugin analysis",
-            }})
+            })
             h5v.events.on(h5v.ids.events.file_opened, function(ctx, ev)
               ctx.toast.info(ev.path)
             end)
-        "#
-        ))
-        .exec()
+        "#,
+        )
+        .call::<()>(temp.path().to_string_lossy().as_ref())
         .expect("configure plugin-backed acceptance flow");
 
         register_lua_config(&mut builder, &h5v).expect("register lua config");

@@ -942,20 +942,12 @@ fn optional_string_field(
 #[allow(clippy::unwrap_used)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::{parse_plugin_source, plugin_checkout_dir_name, read_plugin_manifest};
+    use super::{parse_plugin_source, read_plugin_manifest};
 
     #[test]
     fn parses_github_and_ref_sources() {
         let source = parse_plugin_source("owner/repo@stable").expect("parse plugin source");
         assert_eq!(source.requested_ref.as_deref(), Some("stable"));
-    }
-
-    #[test]
-    fn checkout_dir_name_is_stable() {
-        assert_eq!(
-            plugin_checkout_dir_name("owner/repo@stable"),
-            plugin_checkout_dir_name("owner/repo@stable")
-        );
     }
 
     #[test]

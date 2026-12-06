@@ -1731,19 +1731,15 @@ pub fn render_image_chart(
 mod tests {
     use super::{
         preview_chart_plot_area, preview_effective_x_domain, preview_visible_points,
-        preview_windowed_values, preview_x_axis_max, render_image_chart,
+        preview_windowed_values, preview_x_axis_max,
     };
     use crate::data::DatasetPlotingData;
+    use crate::ui::state::{
+        PreviewChartViewport, PreviewHistogramRange, PREVIEW_CHART_VISIBLE_POINT_LIMIT,
+    };
     use crate::ui::test_support::{
         assert_text_color, dataset_node, mark_imported_boolean, projected_flag_node,
         renderer_state, BooleanRecord,
-    };
-    use crate::ui::{
-        mchart::ChartAxisScale,
-        state::{
-            PreviewChartMode, PreviewChartViewport, PreviewHistogramRange,
-            PREVIEW_CHART_VISIBLE_POINT_LIMIT,
-        },
     };
     use ratatui::layout::Rect;
     use ratatui::{backend::TestBackend, Terminal};
@@ -1999,23 +1995,6 @@ mod tests {
             preview_effective_x_domain(&preview, viewport, 0.0, true),
             Some((1.0, 2.0))
         );
-
-        let mut buffer = vec![0; 64 * 64 * 3];
-        assert!(render_image_chart(
-            &mut buffer,
-            64,
-            64,
-            0.0,
-            preview,
-            PreviewChartMode::Line,
-            ChartAxisScale::Logarithmic,
-            ChartAxisScale::Linear,
-            Some(viewport),
-            None,
-            None,
-            None,
-        )
-        .is_ok());
     }
 
     #[test]

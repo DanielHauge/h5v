@@ -2,7 +2,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
+    path::Path,
     time::UNIX_EPOCH,
 };
 
@@ -36,8 +36,18 @@ pub(super) fn detect_non_hdf5_format(path: &Path) -> Option<SourceFormat> {
 pub(super) fn import_tabular_file(
     source_path: &Path,
     format: SourceFormat,
+    cache_root: Option<&Path>,
 ) -> Result<String, AppError> {
-    let cache_root = import_cache_root()?;
+    let cache_root = cache_root.map_or_else(
+        || {
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("h5v")
+                .join("imports")
+        },
+        Path::to_path_buf,
+    );
+    fs::create_dir_all(&cache_root)?;
     let metadata = fs::metadata(source_path)?;
     let cache_key = import_cache_key(source_path, &metadata, format.label());
     let stem = sanitized_file_stem(source_path);
@@ -64,15 +74,6 @@ pub(super) fn import_tabular_file(
     write_tabular_hdf5(&temp_path, source_path, &imported)?;
     fs::rename(&temp_path, &artifact_path)?;
     Ok(artifact_path.to_string_lossy().into_owned())
-}
-
-fn import_cache_root() -> Result<PathBuf, AppError> {
-    let root = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("h5v")
-        .join("imports");
-    fs::create_dir_all(&root)?;
-    Ok(root)
 }
 
 fn import_cache_key(source_path: &Path, metadata: &fs::Metadata, format_label: &str) -> String {

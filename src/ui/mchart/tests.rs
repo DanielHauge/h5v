@@ -31,9 +31,6 @@ impl Deref for LockedTestFile {
 
 #[allow(deprecated)]
 pub(super) fn make_state() -> MultiChartState {
-    crate::configure::install_registry_snapshot(
-        crate::configure::builtin_registry_snapshot().expect("build builtin registry snapshot"),
-    );
     let (tx_load, _rx_load) = channel();
     let (tx_render, _rx_render) = channel();
     let (tx_expression_refresh, _rx_expression_refresh) = channel();

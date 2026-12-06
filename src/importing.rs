@@ -91,12 +91,19 @@ struct TabularImport {
 }
 
 pub(crate) fn resolve_cli_inputs(paths: &[String]) -> Result<Vec<ResolvedHdf5Input>, AppError> {
+    resolve_cli_inputs_with_cache_root(paths, None)
+}
+
+fn resolve_cli_inputs_with_cache_root(
+    paths: &[String],
+    cache_root: Option<&Path>,
+) -> Result<Vec<ResolvedHdf5Input>, AppError> {
     let mut resolved = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
 
     for raw_path in paths {
         let path = PathBuf::from(raw_path);
-        match resolve_cli_input(&path) {
+        match resolve_cli_input(&path, cache_root) {
             Ok(input) => resolved.push(input),
             Err(error) => errors.push(format!("- {}: {}", path.display(), error)),
         }
@@ -112,7 +119,10 @@ pub(crate) fn resolve_cli_inputs(paths: &[String]) -> Result<Vec<ResolvedHdf5Inp
     Ok(resolved)
 }
 
-fn resolve_cli_input(path: &Path) -> Result<ResolvedHdf5Input, AppError> {
+fn resolve_cli_input(
+    path: &Path,
+    cache_root: Option<&Path>,
+) -> Result<ResolvedHdf5Input, AppError> {
     if !path.exists() {
         return Err(AppError::FileError(format!(
             "Path '{}' does not exist",
@@ -137,7 +147,7 @@ fn resolve_cli_input(path: &Path) -> Result<ResolvedHdf5Input, AppError> {
 
     match detect_non_hdf5_format(path) {
         Some(format) => {
-            let imported_path = import_tabular_file(path, format)?;
+            let imported_path = import_tabular_file(path, format, cache_root)?;
             Ok(ResolvedHdf5Input {
                 original_path: path.to_path_buf(),
                 hdf5_path: imported_path,
@@ -175,8 +185,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        resolve_cli_inputs, COLUMN_ORDER_ATTR, IMPORT_SCHEMA_ATTR, ORIGINAL_NAME_ATTR,
-        TABLE_ORDER_ATTR,
+        resolve_cli_inputs_with_cache_root, COLUMN_ORDER_ATTR, IMPORT_SCHEMA_ATTR,
+        IMPORT_SCHEMA_VERSION, ORIGINAL_NAME_ATTR, TABLE_ORDER_ATTR,
     };
 
     #[test]
@@ -190,11 +200,16 @@ mod tests {
         writeln!(file, "1,,beta").expect("row2");
         writeln!(file, "2,3.0,gamma").expect("row3");
 
-        let resolved =
-            resolve_cli_inputs(&[csv_path.to_string_lossy().into_owned()]).expect("resolve csv");
+        let cache_root = temp.path().join("imports");
+        let resolved = resolve_cli_inputs_with_cache_root(
+            &[csv_path.to_string_lossy().into_owned()],
+            Some(&cache_root),
+        )
+        .expect("resolve csv");
         assert_eq!(resolved.len(), 1);
         assert!(resolved[0].imported);
         assert_eq!(resolved[0].link_name, "sample.csv");
+        assert!(std::path::Path::new(&resolved[0].hdf5_path).starts_with(&cache_root));
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");
         assert!(!imported.link_exists("metadata"));
@@ -213,7 +228,7 @@ mod tests {
             .expect("schema attr")
             .read_scalar::<VarLenUnicode>()
             .expect("read schema");
-        assert_eq!(schema.to_string(), "tabular-v2");
+        assert_eq!(schema.to_string(), IMPORT_SCHEMA_VERSION);
 
         let time = columns.dataset("time").expect("time dataset");
         assert_eq!(
@@ -260,13 +275,45 @@ mod tests {
             .write_scalar(&VarLenUnicode::from_str("native").expect("unicode"))
             .expect("write title attr");
 
-        let resolved =
-            resolve_cli_inputs(&[h5_path.to_string_lossy().into_owned()]).expect("resolve hdf5");
+        let cache_root = temp.path().join("imports");
+        let resolved = resolve_cli_inputs_with_cache_root(
+            &[h5_path.to_string_lossy().into_owned()],
+            Some(&cache_root),
+        )
+        .expect("resolve hdf5");
         assert_eq!(resolved.len(), 1);
         assert!(!resolved[0].imported);
         assert_eq!(resolved[0].hdf5_path, h5_path.to_string_lossy());
         assert_eq!(resolved[0].link_name, "native.h5");
         assert!(!file.link_exists("metadata"));
+        assert!(!cache_root.exists());
+    }
+
+    #[test]
+    fn reports_input_errors_without_initializing_import_cache() {
+        let _guard = crate::test_support::hdf5_test_guard();
+        let temp = tempdir().expect("tempdir");
+        let missing = temp.path().join("missing.csv");
+        let unsupported = temp.path().join("unsupported.txt");
+        std::fs::write(&unsupported, "not a supported format").expect("write unsupported input");
+        let cache_root = temp.path().join("imports");
+        let error = resolve_cli_inputs_with_cache_root(
+            &[
+                missing.to_string_lossy().into_owned(),
+                unsupported.to_string_lossy().into_owned(),
+            ],
+            Some(&cache_root),
+        )
+        .expect_err("reject missing and unsupported inputs")
+        .to_string();
+
+        assert!(error.contains("Failed to open input files"));
+        assert!(error.contains(&format!("'{}' does not exist", missing.display())));
+        assert!(error.contains(&format!(
+            "Unsupported file format for '{}'",
+            unsupported.display()
+        )));
+        assert!(!cache_root.exists());
     }
 
     #[test]
@@ -284,8 +331,11 @@ mod tests {
         sheet.write_number(2, 1, 4.5).expect("cell");
         workbook.save(&xlsx_path).expect("save workbook");
 
-        let resolved =
-            resolve_cli_inputs(&[xlsx_path.to_string_lossy().into_owned()]).expect("resolve xlsx");
+        let resolved = resolve_cli_inputs_with_cache_root(
+            &[xlsx_path.to_string_lossy().into_owned()],
+            Some(temp.path()),
+        )
+        .expect("resolve xlsx");
         assert!(resolved[0].imported);
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");
@@ -329,8 +379,11 @@ mod tests {
         let parquet_path = temp.path().join("sample.parquet");
         write_test_parquet(&parquet_path);
 
-        let resolved = resolve_cli_inputs(&[parquet_path.to_string_lossy().into_owned()])
-            .expect("resolve parquet");
+        let resolved = resolve_cli_inputs_with_cache_root(
+            &[parquet_path.to_string_lossy().into_owned()],
+            Some(temp.path()),
+        )
+        .expect("resolve parquet");
         assert!(resolved[0].imported);
 
         let imported = hdf5_metno::File::open(&resolved[0].hdf5_path).expect("open imported hdf5");

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::Path;
 
 use hdf5_metno::File;
 use tempfile::Builder;
@@ -22,6 +22,13 @@ fn unique_link_name(used: &mut HashSet<String>, desired: &str) -> String {
 }
 
 pub(crate) fn link_resolved(inputs: &[ResolvedHdf5Input]) -> Result<String, AppError> {
+    link_resolved_with_tmp_dir(inputs, None)
+}
+
+pub(crate) fn link_resolved_with_tmp_dir(
+    inputs: &[ResolvedHdf5Input],
+    tmp_dir: Option<&Path>,
+) -> Result<String, AppError> {
     if inputs.is_empty() {
         return Err(AppError::FileError(
             "No resolved inputs were available for linking".to_string(),
@@ -30,7 +37,7 @@ pub(crate) fn link_resolved(inputs: &[ResolvedHdf5Input]) -> Result<String, AppE
 
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
-        if !PathBuf::from(&input.hdf5_path).exists() {
+        if !Path::new(&input.hdf5_path).exists() {
             return Err(AppError::FileError(format!(
                 "Resolved HDF5 artifact '{}' for '{}' does not exist",
                 input.hdf5_path,
@@ -40,7 +47,10 @@ pub(crate) fn link_resolved(inputs: &[ResolvedHdf5Input]) -> Result<String, AppE
         opened.push((input, File::open(&input.hdf5_path)?));
     }
 
-    let tmp_dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let tmp_dir = tmp_dir.map_or_else(
+        || dirs::cache_dir().unwrap_or_else(std::env::temp_dir),
+        Path::to_path_buf,
+    );
     let (_reserved_file, tmp_link_path) = Builder::new()
         .prefix("h5v-link-")
         .suffix(".h5")

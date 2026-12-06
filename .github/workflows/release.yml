@@ -39,6 +39,10 @@ jobs:
             "https://github.com/orhun/git-cliff/releases/download/v2.14.2/$archive" -o "$archive"
           echo "24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4  $archive" | sha256sum --check
           tar -xzf "$archive" git-cliff-2.14.2/git-cliff
+      - name: Test automated commit filtering with pinned git-cliff
+        run: |
+          PATH="$RUNNER_TEMP/release-tools/git-cliff-2.14.2:$PATH" \
+            python3 -B scripts/test_prepare_release.py -v CliffFilterTests
       - name: Derive release and freeze exact source and changelog
         id: identity
         env:
@@ -214,10 +218,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $msi = "$env:RUNNER_TEMP/assets/h5v-$env:TARGET-v$env:H5V_RELEASE_VERSION.msi"
-          $root = "$env:RUNNER_TEMP/msi-extracted"
-          $process = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$root`"") -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "MSI extraction failed: $($process.ExitCode)" }
+          $assets = Join-Path $env:RUNNER_TEMP 'assets'
+          $msi = Join-Path $assets "h5v-$env:TARGET-v$env:H5V_RELEASE_VERSION.msi"
+          if (-not (Test-Path -LiteralPath $msi -PathType Leaf)) {
+            $entries = (Get-ChildItem -LiteralPath $assets -Name -ErrorAction SilentlyContinue) -join ', '
+            throw "Expected cargo-wix MSI at '$msi'. Entries in '$assets': [$entries]"
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'msi-extracted'
+          $log = Join-Path $env:RUNNER_TEMP 'msi-extraction.log'
+          $process = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$root`" /l*v `"$log`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $log -PathType Leaf) { Get-Content -LiteralPath $log -Tail 40 }
+            throw "MSI extraction failed: $($process.ExitCode) for '$msi'"
+          }
           $bins = @(Get-ChildItem $root -Recurse -Filter h5v.exe)
           if ($bins.Count -ne 1) { throw "Expected one MSI executable" }
           & $bins[0].FullName --help
