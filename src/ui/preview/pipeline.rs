@@ -6,13 +6,12 @@ use std::{
 use image::DynamicImage;
 use ratatui_image::thread::ThreadProtocol;
 
-use crate::data::DatasetPlotingData;
 use crate::ui::{
     app::{AppEvent, ChartPreviewLoadedResult, ImageLoadedResult},
     mchart::background::evaluate_preview_expression,
     state::{
-        ChartPreviewKey, ClipboardImageData, ImageLoadKey, PreviewChartViewport,
-        PreviewExpressionRequest, PreviewExpressionResult,
+        ChartPreviewToken, ClipboardImageData, ImageLoadKey, PreviewExpressionRequest,
+        PreviewExpressionResult,
     },
 };
 
@@ -59,38 +58,14 @@ pub(super) fn send_image_success(
     );
 }
 
-pub(super) fn send_chart_failure(
+pub(super) fn send_chart_result(
     tx_events: &Sender<AppEvent>,
-    key: ChartPreviewKey,
-    message: impl Into<String>,
+    token: ChartPreviewToken,
+    result: ChartPreviewLoadedResult,
 ) {
-    send_event(
-        tx_events,
-        AppEvent::PreviewChartLoad(ChartPreviewLoadedResult::Failure {
-            key,
-            message: message.into(),
-        }),
-    );
-}
-
-pub(super) fn send_chart_success(
-    tx_events: &Sender<AppEvent>,
-    key: ChartPreviewKey,
-    protocol: ThreadProtocol,
-    clipboard_image: ClipboardImageData,
-    data_bounds: PreviewChartViewport,
-    data_preview: DatasetPlotingData,
-) {
-    send_event(
-        tx_events,
-        AppEvent::PreviewChartLoad(ChartPreviewLoadedResult::Success {
-            key,
-            protocol,
-            clipboard_image,
-            data_bounds,
-            data_preview,
-        }),
-    );
+    if !token.is_cancelled() {
+        send_event(tx_events, AppEvent::PreviewChartLoad(token, result));
+    }
 }
 
 pub(super) fn send_preview_expression_result(

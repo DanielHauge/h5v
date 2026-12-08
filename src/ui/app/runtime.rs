@@ -9,7 +9,7 @@ use std::{
         Arc,
     },
     thread,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use crate::{
@@ -25,8 +25,8 @@ use crate::{
         mchart::{MultiChartLoadKind, MultiChartLoadResult},
         preview::image::{apply_image_load_result, ImageResizeResult},
         state::{
-            self, AppState, AppToast, ContentShowMode, PreviewExpressionResult,
-            CHART_PREVIEW_CACHE_CAPACITY,
+            self, AppState, AppToast, ChartPreviewToken, ChartPreviwState, ContentShowMode,
+            PreviewExpressionResult, CHART_PREVIEW_CACHE_CAPACITY,
         },
         toast::apply_app_toast,
     },
@@ -122,20 +122,49 @@ fn refresh_image_cell_metrics(
         tx_resize_img.clone(),
         picker.clone(),
     );
-    state.img_state.tx_load_img = crate::ui::preview::image::handle_image_load(
-        tx_events.clone(),
-        tx_resize_img,
-        picker.clone(),
-    );
-    let tx_resize_chartpreview =
-        crate::ui::preview::image::handle_chartpreview_resize(tx_events.clone());
-    state.chart_preview_state.tx_resize_chartpreview = tx_resize_chartpreview.clone();
-    state.chart_preview_state.tx_load_chartpreview =
-        crate::ui::preview::image::handle_chartpreview_load(
-            tx_events.clone(),
-            tx_resize_chartpreview,
-            picker,
-        );
+    state.img_state.tx_load_img =
+        crate::ui::preview::image::handle_image_load(tx_events.clone(), tx_resize_img, picker);
+    // Chart requests carry the new picker, so one worker remains responsible for all chart reads.
+    true
+}
+
+fn apply_chart_preview_load_result(
+    state: &mut ChartPreviwState,
+    token: &ChartPreviewToken,
+    result: ChartPreviewLoadedResult,
+) -> bool {
+    let Some(key) = state.finish_loading(token) else {
+        return false;
+    };
+    match result {
+        ChartPreviewLoadedResult::Success {
+            protocol,
+            clipboard_image,
+            data_bounds,
+            data_preview,
+        } => {
+            if !state.cached_previews.iter().any(|entry| entry.key == key) {
+                state.cache_preview(
+                    key,
+                    clipboard_image.clone(),
+                    data_bounds,
+                    data_preview.clone(),
+                    CHART_PREVIEW_CACHE_CAPACITY,
+                );
+            }
+            state.protocol = Some(protocol);
+            state.clipboard_image = Some(clipboard_image);
+            state.error = None;
+            state.set_current_data(Some(data_preview));
+            state.sync_data_bounds(Some(data_bounds));
+        }
+        ChartPreviewLoadedResult::Failure { message } => {
+            state.cached_previews.retain(|entry| entry.key != key);
+            state.protocol = None;
+            state.clipboard_image = None;
+            state.error = Some(message);
+        }
+    }
     true
 }
 
@@ -305,14 +334,22 @@ pub(super) fn main_recover_loop(
     let mut resize_debounce_generation: u64 = 0;
 
     loop {
-        let event = match state
+        let timeout = state
             .toast_expires_at
-            .map(|expires_at| expires_at.saturating_duration_since(std::time::Instant::now()))
-        {
+            .into_iter()
+            .chain(state.chart_preview_state.loading_wakeup())
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let event = match timeout {
             Some(timeout) => match rx_events.recv_timeout(timeout) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => {
-                    apply_app_toast(&mut state, AppToast::Empty);
+                    if state
+                        .toast_expires_at
+                        .is_some_and(|expires_at| Instant::now() >= expires_at)
+                    {
+                        apply_app_toast(&mut state, AppToast::Empty);
+                    }
                     redraw(terminal, &mut state, new_version.as_deref())?;
                     continue;
                 }
@@ -362,6 +399,7 @@ pub(super) fn main_recover_loop(
                 let selected_before = state.selected_tree_path();
                 let selected_kind_before = selected_item_kind(&state).map(str::to_string);
                 let content_mode_before = state.active_content_mode_handle();
+                let page_before = state.page_state.idx;
                 let focus_before = state.focus.clone();
                 let mode_before = state.mode.clone();
                 let help_open_before = matches!(state.mode, state::Mode::Help);
@@ -384,6 +422,9 @@ pub(super) fn main_recover_loop(
                         continue;
                     }
                 };
+                if state.page_state.idx != page_before {
+                    state.chart_preview_state.cancel_loading();
+                }
                 state
                     .multi_chart
                     .schedule_viewport_detail_loads(state.file.as_ref());
@@ -767,66 +808,11 @@ pub(super) fn main_recover_loop(
                 }
                 redraw(terminal, &mut state, new_version.as_deref())?;
             }
-            AppEvent::PreviewChartLoad(image_loaded_result) => match image_loaded_result {
-                ChartPreviewLoadedResult::Success {
-                    key,
-                    protocol,
-                    clipboard_image,
-                    data_bounds,
-                    data_preview,
-                } => {
-                    state.chart_preview_state.cache_preview(
-                        key.clone(),
-                        clipboard_image.clone(),
-                        data_bounds,
-                        data_preview.clone(),
-                        CHART_PREVIEW_CACHE_CAPACITY,
-                    );
-                    if state.chart_preview_state.pending_key.as_ref() == Some(&key) {
-                        state.chart_preview_state.pending_key = None;
-                    }
-                    if state.chart_preview_state.current_request_key() != Some(key.clone()) {
-                        continue;
-                    }
-                    state.chart_preview_state.protocol = Some(protocol);
-                    state.chart_preview_state.clipboard_image = Some(clipboard_image);
-                    state.chart_preview_state.error = None;
-                    state.chart_preview_state.rendered_mode = Some(key.mode);
-                    state.chart_preview_state.rendered_viewport = key.viewport;
-                    state.chart_preview_state.rendered_roi = key.roi;
-                    state.chart_preview_state.rendered_size = Some((key.width, key.height));
-                    state
-                        .chart_preview_state
-                        .set_current_data(Some(data_preview));
-                    state
-                        .chart_preview_state
-                        .sync_data_bounds(Some(data_bounds));
+            AppEvent::PreviewChartLoad(token, result) => {
+                if apply_chart_preview_load_result(&mut state.chart_preview_state, &token, result) {
                     redraw(terminal, &mut state, new_version.as_deref())?;
                 }
-                ChartPreviewLoadedResult::Failure { key, message } => {
-                    if state.chart_preview_state.pending_key.as_ref() == Some(&key) {
-                        state.chart_preview_state.pending_key = None;
-                    }
-                    if state.chart_preview_state.current_request_key() != Some(key) {
-                        continue;
-                    }
-                    state.chart_preview_state.error = Some(message);
-                    redraw(terminal, &mut state, new_version.as_deref())?;
-                }
-            },
-            AppEvent::PreviewChartResized(image_resize_result) => match image_resize_result {
-                ImageResizeResult::Success(resize_response) => {
-                    if let Some(ref mut protocol) = state.chart_preview_state.protocol {
-                        let _ = protocol.update_resized_protocol(resize_response);
-                        redraw(terminal, &mut state, new_version.as_deref())?;
-                    }
-                }
-                ImageResizeResult::Error(error) => {
-                    state.chart_preview_state.error =
-                        Some(format!("Error resizing chart preview: {error}"));
-                    redraw(terminal, &mut state, new_version.as_deref())?;
-                }
-            },
+            }
             AppEvent::HeatmapLoad(heatmap_loaded_result) => match heatmap_loaded_result {
                 HeatmapLoadedResult::Success { page } => {
                     state.heatmap_render.pending_keys.remove(&page.key);
@@ -1023,10 +1009,12 @@ pub(super) fn main_recover_loop(
             }
         }
     }
+    state.chart_preview_state.cancel_loading();
     state.drain_tree_loads();
     state.drain_navigation_loads();
     state.drain_content_previews();
     state.drain_matrix_viewports();
+    state.chart_preview_state.drain_loads();
     if let Some(file) = state.file.take() {
         file.close()?;
     }
@@ -1045,6 +1033,7 @@ fn redraw(
             result?;
         }
         Err(payload) => {
+            state.chart_preview_state.cancel_loading();
             let message = recovered_ui_panic_message("rendering", payload);
             log_error(&message);
             apply_app_toast(state, AppToast::Error(message.clone()));
@@ -1078,6 +1067,11 @@ fn draw_app_terminal_frame(
 ) -> std::io::Result<()> {
     terminal.draw(|frame| {
         draw_app_frame(frame, state, new_version);
+        // If this frame didn't request the same chart (e.g. Help, Matrix, or image preview),
+        // nothing in the visible UI is waiting for the active attempt anymore.
+        state
+            .chart_preview_state
+            .cancel_unseen_request(frame.count());
         strip_blink_modifiers(frame);
     })?;
     Ok(())
@@ -1093,7 +1087,105 @@ fn draw_error_terminal_frame(terminal: &mut AppTerminal, error: &str) -> std::io
 
 #[cfg(test)]
 mod tests {
-    use super::{navigation_load_is_current, startup_navigation_pending, tree_load_is_current};
+    use super::{
+        apply_chart_preview_load_result, navigation_load_is_current, startup_navigation_pending,
+        tree_load_is_current, ChartPreviewLoadedResult,
+    };
+    use crate::{
+        data::{DatasetPlotingData, PreviewSelection, SliceSelection},
+        ui::{
+            mchart::ChartAxisScale,
+            state::{ChartPreviewKey, ClipboardImageData, PreviewChartMode, PreviewChartViewport},
+            test_support::renderer_state,
+        },
+    };
+
+    #[test]
+    fn chart_preview_rejects_stale_success_and_failure_for_same_key() {
+        let mut app = renderer_state();
+        let state = &mut app.chart_preview_state;
+        let key = ChartPreviewKey {
+            ds_path: "a".to_string(),
+            selection: PreviewSelection {
+                index: vec![],
+                x: 0,
+                slice: SliceSelection::All,
+            },
+            mode: PreviewChartMode::Line,
+            x_axis_scale: ChartAxisScale::Linear,
+            y_axis_scale: ChartAxisScale::Linear,
+            viewport: None,
+            roi: None,
+            histogram_selection: None,
+            histogram_range: None,
+            width: 12,
+            height: 6,
+        };
+        let stale = state.begin_loading(key.clone());
+        let other = state.begin_loading(ChartPreviewKey {
+            ds_path: "b".to_string(),
+            ..key.clone()
+        });
+        let current = state.begin_loading(key.clone());
+        assert!(stale.is_cancelled() && other.is_cancelled());
+        let success = |id| ChartPreviewLoadedResult::Success {
+            protocol: app
+                .multi_chart
+                .picker
+                .new_resize_protocol(image::DynamicImage::new_rgb8(1, 1)),
+            clipboard_image: ClipboardImageData {
+                width: 1,
+                height: 1,
+                bytes: vec![id, 0, 0, 255],
+            },
+            data_bounds: PreviewChartViewport {
+                x_min: 0.0,
+                x_max: 1.0,
+                y_min: 0.0,
+                y_max: 1.0,
+            },
+            data_preview: DatasetPlotingData {
+                data: vec![(0.0, 1.0)],
+                length: 1,
+                min: 1.0,
+                max: 1.0,
+            },
+        };
+        assert!(!apply_chart_preview_load_result(state, &stale, success(1)));
+        assert!(!apply_chart_preview_load_result(
+            state,
+            &stale,
+            ChartPreviewLoadedResult::Failure {
+                message: "stale".to_string()
+            },
+        ));
+        assert!(state.observe_request(&key, 0));
+        assert!(state.cached_previews.is_empty());
+        assert!(state.clipboard_image.is_none());
+        assert!(state.error.is_none());
+        assert!(state.loading_wakeup().is_some());
+
+        assert!(apply_chart_preview_load_result(state, &current, success(2)));
+        assert!(state.pending_key.is_none());
+        assert!(state.loading_wakeup().is_none());
+        assert_eq!(state.cached_previews.len(), 1);
+        assert_eq!(
+            state.clipboard_image.as_ref().map(|image| image.bytes[0]),
+            Some(2)
+        );
+
+        let failed = state.begin_loading(key);
+        assert!(state.loading_wakeup().is_some());
+        assert!(apply_chart_preview_load_result(
+            state,
+            &failed,
+            ChartPreviewLoadedResult::Failure {
+                message: "failed".to_string(),
+            },
+        ));
+        assert!(state.loading_wakeup().is_none());
+        assert_eq!(state.error.as_deref(), Some("failed"));
+    }
 
     #[test]
     fn delayed_tree_result_is_rejected_after_reload() {
@@ -1138,6 +1230,7 @@ fn commit_selection_change(
     if selected_before == selected_after {
         return EventResult::Continue;
     }
+    state.chart_preview_state.cancel_loading();
     state.navigation_generation = state.navigation_generation.wrapping_add(1);
     state.pending_navigation_request = None;
     if let Some(path) = &selected_after {

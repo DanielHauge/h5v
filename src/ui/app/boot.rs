@@ -23,8 +23,8 @@ use crate::{
             MultiChartState,
         },
         preview::image::{
-            handle_chartpreview_load, handle_chartpreview_resize, handle_image_load,
-            handle_image_resize, handle_imagefs_load, handle_imagefsvlen_load,
+            handle_chartpreview_load, handle_image_load, handle_image_resize, handle_imagefs_load,
+            handle_imagefsvlen_load,
         },
         preview::{content::handle_content_preview_load, pipeline::handle_preview_expression_eval},
         state::{
@@ -122,12 +122,7 @@ pub(super) fn prepare_app<'a>(
     let tx_load_imgfsvlen =
         handle_imagefsvlen_load(tx_events.clone(), tx_resize_img.clone(), picker.clone());
     let tx_load_img = handle_image_load(tx_events.clone(), tx_resize_img.clone(), picker.clone());
-    let tx_chart_preview_resize = handle_chartpreview_resize(tx_events.clone());
-    let tx_load_chartpreview = handle_chartpreview_load(
-        tx_events.clone(),
-        tx_chart_preview_resize.clone(),
-        picker.clone(),
-    );
+    let tx_load_chartpreview = handle_chartpreview_load(tx_events.clone());
     let tx_preview_expression = handle_preview_expression_eval(tx_events.clone());
     let tx_load_heatmap = handle_heatmap_load(tx_events.clone());
     let tx_load_mchart = handle_mchart_load(tx_events.clone());
@@ -170,7 +165,6 @@ pub(super) fn prepare_app<'a>(
         rendered_roi: None,
         rendered_size: None,
         pending_key: None,
-        tx_resize_chartpreview: tx_chart_preview_resize,
         tx_load_chartpreview,
         cached_previews: Default::default(),
         viewport: None,

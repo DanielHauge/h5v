@@ -20,15 +20,13 @@ impl AppState<'_> {
     }
 
     pub fn set_content_mode(&mut self, mode: ContentShowMode) {
-        if self.content_mode == ContentShowMode::Heatmap.handle()
-            && mode != ContentShowMode::Heatmap
-        {
-            self.end_heatmap_drag();
-        }
-        self.content_mode = mode.handle();
+        self.set_content_mode_handle(mode.handle());
     }
 
     pub fn set_content_mode_handle(&mut self, handle: ContentModeHandle) {
+        if handle != ContentShowMode::Preview.handle() {
+            self.chart_preview_state.cancel_loading();
+        }
         if self.content_mode == ContentShowMode::Heatmap.handle()
             && handle != ContentShowMode::Heatmap.handle()
         {

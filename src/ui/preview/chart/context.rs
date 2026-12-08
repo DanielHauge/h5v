@@ -1,5 +1,8 @@
+use std::ops::Range;
+
+use plotters::style::IntoFont;
 use ratatui::{
-    layout::{Constraint, Layout, Margin, Rect},
+    layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph},
@@ -26,31 +29,70 @@ use crate::{
     },
 };
 
-use super::MAX_PAGE_SIZE;
+use super::{MAX_PAGE_SIZE, PREVIEW_AXIS_FONT_SIZE, PREVIEW_Y_TICK_MAX};
 
 fn req_matches_paged_chart(page_state: &crate::ui::state::PageState) -> bool {
     matches!(page_state.paged, crate::ui::state::PageType::Chart) && page_state.idx > 0
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PreviewYAxisLayout {
+    Raster,
+    RasterWithTitle,
+    TextHitbox,
+}
+
 pub(super) fn preview_chart_layout(
     width_px: u32,
     height_px: u32,
-    max_value: f64,
-) -> RasterChartLayout {
-    let y_label_area_size = axis_label_area_size(&[max_value], 30);
-    raster_chart_layout(
+    y_bounds: Range<f64>,
+    y_layout: PreviewYAxisLayout,
+) -> Option<RasterChartLayout> {
+    if width_px < 24 || height_px < 16 {
+        return None;
+    }
+    let margin = 10.min(width_px / 12).min(height_px / 12);
+    let inner_width = width_px - 2 * margin;
+    // The 48px plot target is soft: Plotters omits the Y axis entirely
+    // when the label area collapses. Keep a gutter even on small images.
+    let min_plot_width = 48.min(inner_width - (inner_width / 2).min(24));
+    let y_label_area_size = if matches!(y_layout, PreviewYAxisLayout::TextHitbox) {
+        // Keep the text preview's existing mouse geometry; its labels are laid
+        // out separately by Ratatui.
+        axis_label_area_size(&[y_bounds.end], 30)
+    } else {
+        // Measure both ends in the actual preview font, including signs and exponents.
+        // Use the unzoomed bounds for interactive line/scatter charts so the
+        // bitmap and mouse hitbox don't move as the visible ticks change.
+        let font = ("sans-serif", PREVIEW_AXIS_FONT_SIZE).into_font();
+        let label_width = [y_bounds.start, y_bounds.end]
+            .into_iter()
+            .filter_map(|value| font.box_size(&format_axis_number(value)).ok())
+            .map(|(width, _)| width)
+            .max()
+            .unwrap_or(0);
+        let title_width = if matches!(y_layout, PreviewYAxisLayout::RasterWithTitle) {
+            PREVIEW_AXIS_FONT_SIZE + 2
+        } else {
+            0
+        };
+        (label_width + 2 * PREVIEW_Y_TICK_MAX + title_width + 4)
+            .max(30)
+            .min(inner_width / 2)
+    };
+    Some(raster_chart_layout(
         width_px,
         height_px,
         RasterChartLayoutHints {
             preferred_margin: 10,
-            preferred_x_label_area_size: axis_title_label_area_size(18),
+            preferred_x_label_area_size: axis_title_label_area_size(PREVIEW_AXIS_FONT_SIZE),
             preferred_y_label_area_size: y_label_area_size,
-            preferred_x_label_font_size: 18,
-            preferred_y_label_font_size: 18,
-            min_plot_width: 48,
+            preferred_x_label_font_size: PREVIEW_AXIS_FONT_SIZE,
+            preferred_y_label_font_size: PREVIEW_AXIS_FONT_SIZE,
+            min_plot_width,
             min_plot_height: 40,
         },
-    )
+    ))
 }
 
 pub(super) fn preview_x_min(page_state: &crate::ui::state::PageState) -> f64 {
@@ -256,14 +298,10 @@ pub(super) fn preview_stats_info(
     preview_stats_lines("View", &data.data[start..=end], false, is_boolean)
 }
 
-pub(super) fn preview_context_height(
-    mode: crate::ui::state::PreviewChartMode,
-    stats_lines: Option<&[Line<'static>]>,
-) -> u16 {
+pub(super) fn preview_context_height(mode: crate::ui::state::PreviewChartMode) -> u16 {
     if mode == crate::ui::state::PreviewChartMode::Histogram {
-        return stats_lines
-            .map_or(2, |lines| lines.len().clamp(1, 2) as u16)
-            .saturating_add(2);
+        // Reserve both stats rows even while loading so the plot size stays stable.
+        return 4;
     }
     5
 }
@@ -438,8 +476,36 @@ fn preview_view_lines(info: Option<&PageDisplayInfo<'_>>) -> Vec<Line<'static>> 
     ]
 }
 
-// Preserve the established panel-rendering interface without regrouping UI state.
-#[allow(clippy::too_many_arguments)]
+pub(super) fn render_chart_loading(f: &mut Frame<'_>, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+
+    let glyph = configure::configured_symbol(|symbols| symbols.chart.loading_indicator).trim();
+    let message = "Rendering chart…";
+    let full = Line::from(vec![
+        Span::raw(glyph),
+        Span::raw(if glyph.is_empty() { "" } else { " " }),
+        Span::raw(message),
+    ]);
+    let line = [
+        full,
+        Line::raw(message),
+        Line::raw("Rendering…"),
+        Line::raw(glyph),
+    ]
+    .into_iter()
+    .find(|line| (1..=usize::from(area.width)).contains(&line.width()))
+    .unwrap_or_else(|| Line::raw("…"));
+
+    f.render_widget(
+        Paragraph::new(line)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(configure::themed_color(|colors| colors.help.description))),
+        Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+    );
+}
+
 pub(super) fn render_preview_context_panel(
     f: &mut Frame<'_>,
     area: &Rect,
@@ -448,7 +514,6 @@ pub(super) fn render_preview_context_panel(
     state: &mut AppState<'_>,
     view_info: Option<&PageDisplayInfo<'_>>,
     stats_lines: Option<&[Line<'static>]>,
-    loading: bool,
 ) {
     let mode = state.chart_preview_state.mode;
     let title = format!("View & selection [{} · t]", mode.label());
@@ -494,17 +559,7 @@ pub(super) fn render_preview_context_panel(
             Style::default().fg(configure::themed_color(|colors| colors.help.muted))
         }
     };
-    let mut title_spans = Vec::new();
-    if loading {
-        title_spans.push(Span::styled(
-            format!(
-                "{} ",
-                configure::configured_symbol(|symbols| symbols.chart.loading_indicator)
-            ),
-            Style::default().fg(configure::themed_color(|colors| colors.help.description)),
-        ));
-    }
-    title_spans.push(Span::raw(title.clone()));
+    let mut title_spans = vec![Span::raw(title.clone())];
     for (x_axis, label, selected) in &axes {
         title_spans.push(Span::raw(format!("  {label} ")));
         title_spans.push(Span::styled(
@@ -699,11 +754,12 @@ pub(super) fn preview_visible_points(
 pub(super) fn preview_chart_plot_area(
     chart_area: Rect,
     image_cell_size: (u16, u16),
-    max_value: f64,
+    y_bounds: Range<f64>,
+    y_layout: PreviewYAxisLayout,
 ) -> Option<Rect> {
     let width_px = chart_area.width as u32 * image_cell_size.0.max(1) as u32;
     let height_px = chart_area.height as u32 * image_cell_size.1.max(1) as u32;
-    let layout = preview_chart_layout(width_px, height_px, max_value);
+    let layout = preview_chart_layout(width_px, height_px, y_bounds, y_layout)?;
     chart_plot_area_in_rect(
         chart_area,
         width_px,
@@ -727,6 +783,104 @@ mod tests {
 
     use super::preview_context_height;
     use crate::ui::state::PreviewChartMode;
+
+    #[test]
+    fn chart_loading_marker_is_centered_without_moving_axis_controls() {
+        use crate::{
+            configure,
+            h5f::{H5FNode, Node},
+            ui::{mchart::ChartAxisScale, test_support::renderer_state},
+        };
+        use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+
+        let _serial = crate::test_support::serial_test_guard();
+        let mut terminal = Terminal::new(TestBackend::new(90, 14)).expect("test terminal");
+        let mut node = H5FNode::new(Node::Broken("test".into()));
+        let mut state = renderer_state();
+        state.image_protocol_enabled = true;
+        let panel = Rect::new(3, 1, 80, 5);
+        let plot = Rect::new(3, 6, 80, 7);
+        let glyph = configure::configured_symbol(|symbols| symbols.chart.loading_indicator).trim();
+        let message = format!("{glyph} Rendering chart…");
+        let message = message.trim_start();
+        let message_width = Line::raw(message).width() as u16;
+        let center = Rect::new(
+            plot.x + (plot.width - message_width) / 2,
+            plot.y + plot.height / 2,
+            message_width,
+            1,
+        );
+        let mut original_title = None;
+
+        for show_marker in [false, true] {
+            state.ui_layout.preview_axis_scales.clear();
+            terminal
+                .draw(|f| {
+                    super::render_preview_context_panel(
+                        f,
+                        &panel,
+                        &mut node,
+                        &[42],
+                        &mut state,
+                        None,
+                        None,
+                    );
+                    if show_marker {
+                        super::render_chart_loading(f, plot);
+                    }
+                })
+                .expect("draw preview");
+            let buffer = terminal.backend().buffer();
+            let row = |area: Rect| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, area.y)].symbol())
+                    .collect::<String>()
+            };
+            assert_eq!(state.ui_layout.preview_axis_scales.len(), 6);
+            for hitbox in &state.ui_layout.preview_axis_scales {
+                assert_eq!(hitbox.area.y, panel.y);
+                assert_eq!(
+                    row(hitbox.area),
+                    match hitbox.scale {
+                        ChartAxisScale::Linear => " Lin ",
+                        ChartAxisScale::Logarithmic => " Log ",
+                        ChartAxisScale::SymLog => " Sym ",
+                    },
+                );
+            }
+
+            if let Some(original) = original_title.as_ref() {
+                assert_eq!(&row(panel), original);
+                let rendered = row(center);
+                assert!(rendered.starts_with(glyph));
+                assert!(rendered.ends_with("Rendering chart…"));
+                assert_eq!(
+                    buffer[(center.x, center.y)].fg,
+                    configure::themed_color(|colors| colors.help.description)
+                );
+            } else {
+                original_title = Some(row(panel));
+                assert!(row(center).trim().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_chart_loading_marker_shortens_instead_of_clipping() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _serial = crate::test_support::serial_test_guard();
+        for (width, message) in [(16, "Rendering chart…"), (10, "Rendering…")] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).expect("test terminal");
+            terminal
+                .draw(|f| super::render_chart_loading(f, f.area()))
+                .expect("draw narrow marker");
+            let row = (0..width)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert_eq!(row, message);
+        }
+    }
 
     #[test]
     fn boolean_precise_chart_values_are_colored_but_statistics_stay_numeric() {
@@ -768,18 +922,14 @@ mod tests {
     }
 
     #[test]
-    fn histogram_context_height_tracks_its_one_or_two_stats_rows() {
-        assert_eq!(
-            preview_context_height(PreviewChartMode::Histogram, Some(&[Line::from("bins")])),
-            3
-        );
-        assert_eq!(
-            preview_context_height(
-                PreviewChartMode::Histogram,
-                Some(&[Line::from("bins"), Line::from("selection")]),
-            ),
-            4
-        );
-        assert_eq!(preview_context_height(PreviewChartMode::Line, None), 5);
+    fn histogram_context_height_always_reserves_two_stats_rows() {
+        assert_eq!(preview_context_height(PreviewChartMode::Histogram), 4);
+        for mode in [
+            PreviewChartMode::Line,
+            PreviewChartMode::Scatter,
+            PreviewChartMode::BoxPlot,
+        ] {
+            assert_eq!(preview_context_height(mode), 5);
+        }
     }
 }

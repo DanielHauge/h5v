@@ -138,6 +138,7 @@ impl ChartPreviwState {
     }
 
     pub(crate) fn invalidate_render(&mut self) {
+        self.cancel_loading();
         self.protocol = None;
         self.clipboard_image = None;
         self.error = None;
@@ -145,7 +146,6 @@ impl ChartPreviwState {
         self.rendered_viewport = None;
         self.rendered_roi = None;
         self.rendered_size = None;
-        self.pending_key = None;
         self.cached_previews.clear();
     }
 
@@ -154,6 +154,7 @@ impl ChartPreviwState {
         if self.mode == next {
             return false;
         }
+        self.cancel_loading();
         self.mode = next;
         if !self.mode.supports_x_log_scale() {
             self.x_axis_scale = ChartAxisScale::Linear;
@@ -169,6 +170,7 @@ impl ChartPreviwState {
     }
 
     pub fn reset_viewport(&mut self) {
+        self.cancel_loading();
         self.viewport = None;
         self.data_bounds = None;
         self.current_data = None;
@@ -234,6 +236,9 @@ impl ChartPreviwState {
         }
         let had_roi = self.roi.is_some();
         self.roi = None;
+        if had_roi {
+            self.cancel_loading();
+        }
         had_roi
     }
 
@@ -291,6 +296,7 @@ impl ChartPreviwState {
         if self.viewport == next {
             return false;
         }
+        self.cancel_loading();
         self.viewport = next;
         true
     }
@@ -707,6 +713,7 @@ impl ChartPreviwState {
         let Some(hit) = self.roi_at_position(column, row) else {
             return false;
         };
+        self.cancel_loading();
         self.roi = match self.roi {
             None => Some(hit),
             Some(existing) if existing.selection_count < 2 => Some(PreviewChartRoi {

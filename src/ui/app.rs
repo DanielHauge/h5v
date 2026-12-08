@@ -15,7 +15,7 @@ use crate::{
         mchart::{MultiChartExpressionRefreshResult, MultiChartLoadResult},
         preview::image::ImageResizeResult,
         state::{
-            self, AppToast, ChartPreviewKey, ContentPreviewKey, HeatmapLoadedPage,
+            self, AppToast, ChartPreviewToken, ContentPreviewKey, HeatmapLoadedPage,
             HeatmapRenderKey, ImageLoadKey, PreviewExpressionResult,
         },
     },
@@ -160,8 +160,7 @@ pub enum AppEvent {
     PreviewExpression(PreviewExpressionResult),
     ContentPreview(ContentPreviewLoadedResult),
     MatrixViewport(MatrixViewportLoadedResult),
-    PreviewChartLoad(ChartPreviewLoadedResult),
-    PreviewChartResized(ImageResizeResult),
+    PreviewChartLoad(ChartPreviewToken, ChartPreviewLoadedResult),
     HeatmapLoad(HeatmapLoadedResult),
     MultiChartLoad(MultiChartLoadResult),
     MultiChartExpressionRefresh(MultiChartExpressionRefreshResult),
@@ -272,14 +271,12 @@ pub enum ImageLoadedResult {
 #[allow(clippy::large_enum_variant)]
 pub enum ChartPreviewLoadedResult {
     Success {
-        key: ChartPreviewKey,
-        protocol: ratatui_image::thread::ThreadProtocol,
+        protocol: ratatui_image::protocol::StatefulProtocol,
         clipboard_image: state::ClipboardImageData,
         data_bounds: state::PreviewChartViewport,
         data_preview: DatasetPlotingData,
     },
     Failure {
-        key: ChartPreviewKey,
         message: String,
     },
 }

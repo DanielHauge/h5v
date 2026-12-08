@@ -63,6 +63,7 @@ libc = "0.2"
 mlua = { version = "0.12", features = ["async", "lua55", "vendored"] }
 ndarray = "0.17"
 plotters = "0.3"
+plotters-backend = "0.3"
 ratatui = { version = "0.30", features = ["all-widgets"] }
 ratatui-image = { version = "11.1", default-features = false, features = [
     "image-defaults",

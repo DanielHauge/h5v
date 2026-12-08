@@ -138,7 +138,6 @@ pub(super) fn renderer_state() -> AppState<'static> {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview: disconnected_sender(),
             tx_load_chartpreview: disconnected_sender(),
             cached_previews: Default::default(),
             viewport: None,

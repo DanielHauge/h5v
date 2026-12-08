@@ -1,6 +1,9 @@
+use std::{sync::mpsc::channel, time::Instant};
+
 use super::{
-    CachedChartPreview, CachedImage, ChartPreviewKey, ChartPreviwState, ClipboardImageData,
-    DatasetPlotingData, ImageLoadKey, ImgState, PreviewChartViewport,
+    CachedChartPreview, CachedImage, ChartPreviewAttempt, ChartPreviewKey, ChartPreviewToken,
+    ChartPreviewWork, ChartPreviwState, ClipboardImageData, DatasetPlotingData, ImageLoadKey,
+    ImgState, PreviewChartViewport, CHART_PREVIEW_LOADING_DELAY,
 };
 
 impl ImgState {
@@ -155,7 +158,23 @@ impl ChartPreviwState {
         }
     }
 
-    pub fn begin_loading(&mut self, key: ChartPreviewKey) {
+    pub fn begin_loading(&mut self, key: ChartPreviewKey) -> ChartPreviewToken {
+        self.begin_loading_at(key, Instant::now())
+    }
+
+    pub(super) fn begin_loading_at(
+        &mut self,
+        key: ChartPreviewKey,
+        now: Instant,
+    ) -> ChartPreviewToken {
+        self.cancel_loading();
+        let token = ChartPreviewToken::default();
+        // Keep loaded data available for hit testing while rerendering this selection.
+        if self.ds_loaded.as_deref() != Some(key.ds_path.as_str())
+            || self.ds_selection.as_ref() != Some(&key.selection)
+        {
+            self.current_data = None;
+        }
         self.ds_loaded = Some(key.ds_path.clone());
         self.ds_selection = Some(key.selection.clone());
         self.rendered_mode = Some(key.mode);
@@ -163,11 +182,88 @@ impl ChartPreviwState {
         self.rendered_roi = key.roi;
         self.rendered_size = Some((key.width, key.height));
         self.error = None;
-        self.current_data = None;
-        self.pending_key = Some(key);
+        self.pending_key = Some(ChartPreviewAttempt {
+            key,
+            token: token.clone(),
+            last_seen_frame: None,
+            loading_deadline: now + CHART_PREVIEW_LOADING_DELAY,
+            loading_shown: false,
+        });
+        token
+    }
+
+    /// Retain identical work across redraws, but supersede a changed key even during debounce.
+    pub fn observe_request(&mut self, key: &ChartPreviewKey, frame: usize) -> bool {
+        if let Some(attempt) = &mut self.pending_key {
+            if &attempt.key == key {
+                attempt.last_seen_frame = Some(frame);
+                return true;
+            }
+            self.cancel_loading();
+        }
+        false
+    }
+
+    pub fn loading_wakeup(&self) -> Option<Instant> {
+        let attempt = self.pending_key.as_ref()?;
+        (!attempt.loading_shown).then_some(attempt.loading_deadline)
+    }
+
+    pub fn show_loading_indicator(&mut self, frame: usize, now: Instant) -> bool {
+        let Some(attempt) = self
+            .pending_key
+            .as_mut()
+            .filter(|attempt| attempt.last_seen_frame == Some(frame))
+        else {
+            return false;
+        };
+        // Mark on draw so a frame prompted by other input can also consume the wakeup.
+        attempt.loading_shown |= now >= attempt.loading_deadline;
+        attempt.loading_shown
+    }
+
+    pub fn cancel_unseen_request(&mut self, frame: usize) {
+        if self
+            .pending_key
+            .as_ref()
+            .is_some_and(|attempt| attempt.last_seen_frame != Some(frame))
+        {
+            self.cancel_loading();
+        }
+    }
+
+    pub fn cancel_loading(&mut self) {
+        if self.pending_key.take().is_some() {
+            // The recorded render key describes the now-cancelled attempt, not the retained image.
+            self.rendered_size = None;
+            self.protocol = None;
+            self.clipboard_image = None;
+        }
+    }
+
+    pub fn finish_loading(&mut self, token: &ChartPreviewToken) -> Option<ChartPreviewKey> {
+        let attempt = self.pending_key.as_ref()?;
+        if !attempt.token.same_attempt(token) {
+            return None;
+        }
+        self.pending_key.take().map(|attempt| attempt.key.clone())
+    }
+
+    /// Release worker-owned dataset handles before explicitly closing or reopening the file.
+    pub fn drain_loads(&mut self) {
+        self.cancel_loading();
+        let (done_tx, done_rx) = channel();
+        if self
+            .tx_load_chartpreview
+            .send(ChartPreviewWork::Drain(done_tx))
+            .is_ok()
+        {
+            let _ = done_rx.recv();
+        }
     }
 
     pub fn clear_rendered_preview(&mut self) {
+        self.cancel_loading();
         self.ds_loaded = None;
         self.ds_selection = None;
         self.rendered_mode = None;
@@ -177,7 +273,6 @@ impl ChartPreviwState {
         self.protocol = None;
         self.clipboard_image = None;
         self.error = None;
-        self.pending_key = None;
         self.last_plot_area = None;
         self.drag_state = None;
     }

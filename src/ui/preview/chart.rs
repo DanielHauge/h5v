@@ -1,10 +1,14 @@
 use hdf5_metno::types::TypeDescriptor;
 use plotters::{
-    chart::ChartBuilder,
-    prelude::{BitMapBackend, IntoDrawingArea, IntoLogRange, Text},
+    chart::{ChartBuilder, LabelAreaPosition},
+    coord::{
+        combinators::WithKeyPoints,
+        ranged1d::{BoldPoints, Ranged},
+    },
+    prelude::{BindKeyPoints, IntoDrawingArea, IntoLogRange, LogCoord, Text},
     style::{
         text_anchor::{HPos, Pos, VPos},
-        Color as _, IntoFont, RGBColor, ShapeStyle,
+        Color as _, IntoFont, RGBColor, ShapeStyle, TextStyle,
     },
 };
 
@@ -26,7 +30,10 @@ use crate::{
         DatasetMetaState, H5FNode, HasPath, Node,
     },
     ui::{
-        chart_math::{format_axis_number, normalized_log_axis_bounds, symlog, symlog_inverse},
+        chart_math::{
+            format_axis_number, normalized_log_axis_bounds, symlog, symlog_inverse,
+            RasterChartLayout,
+        },
         chart_stats::{box_plot_summary, histogram_summary, histogram_summary_with_scale},
         matrix::{EnumRenderer, RenderIntercept},
         mchart::ChartAxisScale,
@@ -44,13 +51,16 @@ use crate::{
     },
 };
 
+mod bitmap;
 mod context;
 mod protocol;
 
+use bitmap::PreviewBitmap;
 use context::{
     copy_page_display_info, preview_chart_layout, preview_chart_plot_area, preview_context_height,
     preview_roi_range, preview_roi_x_bounds, preview_stats_info, preview_view_info,
     preview_visible_points, preview_x_axis_max, preview_x_min, render_preview_context_panel,
+    PreviewYAxisLayout,
 };
 pub(crate) use context::{
     preview_chart_data_bounds, preview_effective_x_domain, preview_visible_index_window,
@@ -61,6 +71,10 @@ use protocol::{clear_active_chart_preview, queue_chart_preview_load};
 pub const MAX_PAGE_SIZE: usize = 2_500_000;
 const PREVIEW_POINT_MARKER_RADIUS: i32 = 5;
 const PREVIEW_SELECTED_POINT_MARKER_RADIUS: i32 = 7;
+const PREVIEW_CHART_TOO_SMALL: &str = "Pane is too small to show the chart";
+const PREVIEW_AXIS_FONT_SIZE: u32 = 18;
+const PREVIEW_Y_TICK_MAX: u32 = 5;
+const MIN_Y_LABEL_FONT: u32 = 6;
 
 fn valid_log_range(min: f64, max: f64) -> bool {
     min.is_finite() && max.is_finite() && min > 0.0 && max > min
@@ -93,6 +107,119 @@ fn axis_label(scale: ChartAxisScale, value: f64) -> String {
         ChartAxisScale::SymLog => symlog_inverse(value),
         ChartAxisScale::Logarithmic => value.exp(),
         ChartAxisScale::Linear => value,
+    })
+}
+
+fn preview_raster_y_axis(
+    layout: RasterChartLayout,
+    height: u32,
+    axis: &RGBColor,
+) -> (TextStyle<'static>, usize, i32) {
+    let plot_height = height - 2 * layout.margin - layout.x_label_area_size;
+    let font = layout
+        .y_label_font_size
+        .min((plot_height / 2).saturating_sub(2));
+    let labels = if font < MIN_Y_LABEL_FONT {
+        0
+    } else {
+        (1 + plot_height / (font + 2)).clamp(2, 11) as usize
+    };
+    // Unlike Plotters' default, base tick length on the label gutter,
+    // not the plot size; there must also be room for the text.
+    let tick = (layout.y_label_area_size / 6).min(PREVIEW_Y_TICK_MAX) as i32;
+    (
+        ("sans-serif", font.max(1)).into_font().color(axis),
+        labels,
+        tick,
+    )
+}
+
+fn preview_raster_y_label_space(
+    layout: RasterChartLayout,
+    tick: i32,
+    has_title: bool,
+) -> (u32, bool) {
+    // Plotters places the right-aligned text twice the tick length from the axis.
+    let width = layout.y_label_area_size.saturating_sub(2 * tick as u32);
+    let title_width = layout.x_label_font_size + 2;
+    // On constrained charts reserve space for numbers before the rotated title.
+    let show_title = has_title && width >= title_width + 2 * MIN_Y_LABEL_FONT;
+    (width - if show_title { title_width } else { 0 }, show_title)
+}
+
+fn preview_raster_y_label_fits(label: &str, style: &TextStyle<'_>, width: u32) -> bool {
+    !style.font.box_size(label).is_ok_and(|(w, _)| w > width)
+}
+
+fn fit_preview_raster_y_labels(
+    mut style: TextStyle<'static>,
+    width: u32,
+    range: &impl Ranged<ValueType = f64>,
+    count: usize,
+    format_label: impl Fn(&f64) -> String,
+) -> TextStyle<'static> {
+    if count == 0 {
+        return style;
+    }
+    // Use one size for the actual major ticks. Zooming and transformed scales
+    // can require more digits than the fixed gutter's unzoomed bounds did.
+    let labels = range
+        .key_points(BoldPoints(count))
+        .iter()
+        .map(format_label)
+        .collect::<Vec<_>>();
+    while style.font.get_size() > f64::from(MIN_Y_LABEL_FONT)
+        && labels
+            .iter()
+            .any(|label| !preview_raster_y_label_fits(label, &style, width))
+    {
+        style.font = style.font.resize(style.font.get_size() - 1.0);
+    }
+    style
+}
+
+fn preview_raster_y_label(label: String, style: &TextStyle<'_>, width: u32) -> String {
+    // Do not let Plotters clip digits or signs off the left edge.
+    if !preview_raster_y_label_fits(&label, style, width) {
+        return String::new();
+    }
+    label
+}
+
+fn preview_log_y_range(min: f64, max: f64, labels: usize) -> WithKeyPoints<LogCoord<f64>> {
+    let range = (min..max).log_scale();
+    if labels == 0 {
+        return range.with_key_points(Vec::new());
+    }
+    let coord = LogCoord::from(range.clone());
+    let mut ticks = coord.key_points(labels);
+    if ticks.is_empty() {
+        // No power of ten falls in this view. Keep the mapping logarithmic
+        // and label the actual bounds rather than extending the range.
+        ticks = vec![min, max];
+    }
+    range
+        .with_key_points(ticks)
+        .with_light_points(coord.key_points(labels * 10))
+}
+
+fn preview_chart_too_small() -> AppError {
+    AppError::DrawingError(PREVIEW_CHART_TOO_SMALL.into())
+}
+
+fn short_text_y_labels(area: Rect, viewport: PreviewChartViewport) -> [Span<'static>; 2] {
+    [viewport.y_min, viewport.y_max].map(|value| {
+        let label = Span::styled(
+            format_axis_number(value),
+            configure::themed_color(|colors| colors.chart.label),
+        );
+        // Ratatui reserves at most a third of the width for Y labels.
+        // Keep the axis, but don't show a partial number.
+        if label.width() > usize::from(area.width / 3) {
+            Span::raw("")
+        } else {
+            label
+        }
     })
 }
 
@@ -168,15 +295,60 @@ fn preview_chart_interaction_plot_area(
         let scale = state
             .chart_preview_state
             .effective_axis_scale_for_renderer(true, state.image_protocol_enabled);
+        let y_layout = if state.image_protocol_enabled {
+            PreviewYAxisLayout::RasterWithTitle
+        } else {
+            PreviewYAxisLayout::TextHitbox
+        };
         return histogram_summary_with_scale(&values, scale).and_then(|summary| {
-            preview_chart_plot_area(chart_area, state.image_cell_size, summary.count_max)
+            preview_chart_plot_area(
+                chart_area,
+                state.image_cell_size,
+                0.0..summary.count_max,
+                y_layout,
+            )
         });
     }
+    if !state.image_protocol_enabled && (chart_area.height < 4 || chart_area.width < 2) {
+        if !state.chart_preview_state.mode.supports_roi()
+            || chart_area.width < 2
+            || chart_area.height < 2
+        {
+            return None;
+        }
+        let viewport = state.chart_preview_state.effective_viewport()?;
+        // The short text chart has only the Y labels and the axis column
+        // outside its graph.
+        let gutter = short_text_y_labels(chart_area, viewport)
+            .iter()
+            .map(Span::width)
+            .max()
+            .unwrap_or(0) as u16
+            + 1;
+        return Some(Rect::new(
+            chart_area.x + gutter,
+            chart_area.y,
+            chart_area.width - gutter,
+            chart_area.height,
+        ));
+    }
+    let y_layout = if state.image_protocol_enabled {
+        PreviewYAxisLayout::Raster
+    } else {
+        PreviewYAxisLayout::TextHitbox
+    };
     state
         .chart_preview_state
         .mode
         .supports_roi()
-        .then(|| preview_chart_plot_area(chart_area, state.image_cell_size, data.max))
+        .then(|| {
+            preview_chart_plot_area(
+                chart_area,
+                state.image_cell_size,
+                data.min..data.max,
+                y_layout,
+            )
+        })
         .flatten()
 }
 
@@ -582,10 +754,7 @@ pub fn render_chart_preview(
         .or_else(|| page_info.as_ref().map(copy_page_display_info));
     let stats_info = preview_stats_info(state, ds_meta.is_boolean);
     let areas_split = Layout::vertical(vec![
-        Constraint::Length(preview_context_height(
-            state.chart_preview_state.mode,
-            stats_info.as_deref(),
-        )),
+        Constraint::Length(preview_context_height(state.chart_preview_state.mode)),
         Constraint::Min(1),
     ])
     .split(*area);
@@ -680,7 +849,6 @@ pub fn render_chart_preview(
         state,
         selector_info.as_ref(),
         stats_info.as_deref(),
-        state.chart_preview_state.pending_key.is_some(),
     );
 
     Ok(())
@@ -843,10 +1011,7 @@ fn render_projected_chart_preview(
         .or_else(|| page_info.as_ref().map(copy_page_display_info));
     let stats_info = preview_stats_info(state, ds_meta.is_boolean);
     let areas_split = Layout::vertical(vec![
-        Constraint::Length(preview_context_height(
-            state.chart_preview_state.mode,
-            stats_info.as_deref(),
-        )),
+        Constraint::Length(preview_context_height(state.chart_preview_state.mode)),
         Constraint::Min(1),
     ])
     .split(*area);
@@ -944,7 +1109,6 @@ fn render_projected_chart_preview(
         state,
         selector_info.as_ref(),
         stats_info.as_deref(),
-        state.chart_preview_state.pending_key.is_some(),
     );
     Ok(())
 }
@@ -1043,36 +1207,42 @@ fn render_chart_widget(
         }
         return;
     }
-    let x_label_count = match chart_area.width {
-        0..=7 => 1,
-        _ => chart_area.width / 8,
+    if chart_area.width < 2 || chart_area.height < 2 {
+        f.render_widget(Paragraph::new(PREVIEW_CHART_TOO_SMALL), *chart_area);
+        return;
+    }
+    // Keep both plot rows for the Y bounds when the text pane is very short.
+    let x_labels = if chart_area.height < 4 {
+        Vec::new()
+    } else {
+        let x_label_count = (chart_area.width / 8).max(1);
+        (0..=x_label_count)
+            .map(|i| {
+                let x = viewport.x_min
+                    + (viewport.x_max - viewport.x_min) * (i as f64) / (x_label_count as f64);
+                Span::styled(
+                    format_axis_number(x),
+                    configure::themed_color(|colors| colors.chart.label),
+                )
+            })
+            .collect::<Vec<_>>()
     };
-    let x_labels = (0..=x_label_count)
-        .map(|i| {
-            let x = viewport.x_min
-                + (viewport.x_max - viewport.x_min) * (i as f64) / (x_label_count as f64);
-            Span::styled(
-                format_axis_number(x),
-                configure::themed_color(|colors| colors.chart.label),
-            )
-        })
-        .collect::<Vec<_>>();
 
-    let y_label_count = match chart_area.height {
-        0 => 0,
-        _ => chart_area.height / 4,
+    let y_labels = if chart_area.height < 4 {
+        short_text_y_labels(*chart_area, viewport).to_vec()
+    } else {
+        let y_label_count = chart_area.height / 4;
+        (0..=y_label_count)
+            .map(|i| {
+                let y = viewport.y_min
+                    + (viewport.y_max - viewport.y_min) * (i as f64) / (y_label_count as f64);
+                Span::styled(
+                    format_axis_number(y),
+                    configure::themed_color(|colors| colors.chart.label),
+                )
+            })
+            .collect()
     };
-
-    let y_labels = (0..=y_label_count)
-        .map(|i| {
-            let y = viewport.y_min
-                + (viewport.y_max - viewport.y_min) * (i as f64) / (y_label_count as f64);
-            Span::styled(
-                format_axis_number(y),
-                configure::themed_color(|colors| colors.chart.label),
-            )
-        })
-        .collect::<Vec<_>>();
 
     let data = data_preview
         .data
@@ -1193,6 +1363,27 @@ fn render_chart_widget(
     f.render_widget(chart, *chart_area);
 }
 
+fn check_chart_render_cancelled(is_cancelled: &dyn Fn() -> bool) -> Result<(), AppError> {
+    if is_cancelled() {
+        return Err(AppError::DrawingError("preview drawing cancelled".into()));
+    }
+    Ok(())
+}
+
+fn collect_preview_path(
+    points: &[(f64, f64)],
+    project: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(f64, f64)>, AppError> {
+    // LineSeries collects its entire input before the backend sees any points.
+    let mut path = Vec::new();
+    for chunk in points.chunks(1024) {
+        check_chart_render_cancelled(is_cancelled)?;
+        path.extend(chunk.iter().copied().filter_map(&project));
+    }
+    Ok(path)
+}
+
 // Preserve the established image renderer interface and its explicit inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn render_image_chart(
@@ -1209,7 +1400,41 @@ pub fn render_image_chart(
     histogram_selection: Option<crate::ui::state::PreviewHistogramSelection>,
     histogram_range: Option<crate::ui::state::PreviewHistogramRange>,
 ) -> Result<(), AppError> {
+    render_image_chart_cancellable(
+        buffer,
+        width,
+        height,
+        x_min,
+        data_preview,
+        mode,
+        x_axis_scale,
+        y_axis_scale,
+        viewport,
+        roi,
+        histogram_selection,
+        histogram_range,
+        &|| false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_image_chart_cancellable(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    x_min: f64,
+    data_preview: DatasetPlotingData,
+    mode: PreviewChartMode,
+    x_axis_scale: ChartAxisScale,
+    y_axis_scale: ChartAxisScale,
+    viewport: Option<PreviewChartViewport>,
+    roi: Option<PreviewChartRoi>,
+    histogram_selection: Option<crate::ui::state::PreviewHistogramSelection>,
+    histogram_range: Option<crate::ui::state::PreviewHistogramRange>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), AppError> {
     let _image_render_timer = perf::metrics().preview.chart_image_render.start();
+    check_chart_render_cancelled(is_cancelled)?;
     let (bg_r, bg_g, bg_b) =
         configure::rgb_channels(configure::themed_color(|colors| colors.chart.plot_bg));
     let (grid_r, grid_g, grid_b) =
@@ -1239,6 +1464,7 @@ pub fn render_image_chart(
     });
     if matches!(mode, PreviewChartMode::Histogram) {
         let values = preview_windowed_values(&data_preview, viewport, x_min, histogram_range);
+        check_chart_render_cancelled(is_cancelled)?;
         let histogram_scale = if x_axis_scale == ChartAxisScale::Logarithmic
             && !values.iter().all(|value| *value > 0.0)
         {
@@ -1251,10 +1477,19 @@ pub fn render_image_chart(
                 "No finite values available for histogram preview".to_string(),
             ));
         };
-        let root = BitMapBackend::with_buffer(buffer, (width, height)).into_drawing_area();
+        let layout = preview_chart_layout(
+            width,
+            height,
+            0.0..summary.count_max,
+            PreviewYAxisLayout::RasterWithTitle,
+        )
+        .ok_or_else(preview_chart_too_small)?;
+        let (y_label_style, y_labels, y_tick) = preview_raster_y_axis(layout, height, &axis);
+        let (y_label_width, y_title) = preview_raster_y_label_space(layout, y_tick, true);
+        let y_label = |value: &f64| format_axis_number(*value);
+        let root = PreviewBitmap::new(buffer, (width, height), is_cancelled).into_drawing_area();
         root.fill(&plot_bg)
             .map_err(|e| AppError::DrawingError(format!("Error filling background: {}", e)))?;
-        let layout = preview_chart_layout(width, height, summary.count_max);
         macro_rules! draw_histogram {
             ($x:expr) => {
                 let mut chart = ChartBuilder::on(&root)
@@ -1285,23 +1520,31 @@ pub fn render_image_chart(
                             )
                         })
                         .collect::<Vec<_>>();
-                chart
-                    .configure_mesh()
-                    .x_desc(format!("visible distribution ({} bins)", summary.bin_count))
-                    .y_desc("count")
+                let y_label_style = fit_preview_raster_y_labels(
+                    y_label_style,
+                    y_label_width,
+                    chart.as_coord_spec().y_spec(),
+                    y_labels,
+                    y_label,
+                );
+                let mut mesh = chart.configure_mesh();
+                if y_title {
+                    mesh.y_desc("count");
+                }
+                mesh.x_desc(format!("visible distribution ({} bins)", summary.bin_count))
                     .disable_x_mesh()
                     .x_labels(0)
-                    .y_label_formatter(&|value| format_axis_number(*value))
+                    .y_labels(y_labels)
+                    .set_tick_mark_size(LabelAreaPosition::Left, y_tick)
+                    .y_label_formatter(&|value| {
+                        preview_raster_y_label(y_label(value), &y_label_style, y_label_width)
+                    })
                     .x_label_style(
                         ("sans-serif", layout.x_label_font_size)
                             .into_font()
                             .color(&axis),
                     )
-                    .y_label_style(
-                        ("sans-serif", layout.y_label_font_size)
-                            .into_font()
-                            .color(&axis),
-                    )
+                    .y_label_style(y_label_style.clone())
                     .axis_style(ShapeStyle::from(&axis).stroke_width(2))
                     .light_line_style(grid.mix(0.35))
                     .bold_line_style(grid.mix(0.55))
@@ -1381,15 +1624,32 @@ pub fn render_image_chart(
     }
     if matches!(mode, PreviewChartMode::BoxPlot) {
         let values = preview_windowed_values(&data_preview, viewport, x_min, None);
+        check_chart_render_cancelled(is_cancelled)?;
         let Some(summary) = box_plot_summary(&values) else {
             return Err(AppError::DrawingError(
                 "No finite values available for box-plot preview".to_string(),
             ));
         };
-        let root = BitMapBackend::with_buffer(buffer, (width, height)).into_drawing_area();
+        let layout = preview_chart_layout(
+            width,
+            height,
+            data_preview.min..data_preview.max,
+            PreviewYAxisLayout::RasterWithTitle,
+        )
+        .ok_or_else(preview_chart_too_small)?;
+        let (y_label_style, y_labels, y_tick) = preview_raster_y_axis(layout, height, &axis);
+        let (y_label_width, y_title) = preview_raster_y_label_space(layout, y_tick, true);
+        let y_label = |value: &f64| {
+            if y_axis_scale == ChartAxisScale::SymLog {
+                axis_label(y_axis_scale, *value)
+            } else {
+                // Plotters' native log coordinates supply the original value.
+                format_axis_number(*value)
+            }
+        };
+        let root = PreviewBitmap::new(buffer, (width, height), is_cancelled).into_drawing_area();
         root.fill(&plot_bg)
             .map_err(|e| AppError::DrawingError(format!("Error filling background: {}", e)))?;
-        let layout = preview_chart_layout(width, height, summary.value_max);
         macro_rules! draw_box_plot {
             ($y:expr) => {
                 let mut chart = ChartBuilder::on(&root)
@@ -1398,23 +1658,31 @@ pub fn render_image_chart(
                     .y_label_area_size(layout.y_label_area_size)
                     .build_cartesian_2d(0.5..1.5, $y)
                     .map_err(|e| AppError::DrawingError(format!("Error building chart: {}", e)))?;
-                chart
-                    .configure_mesh()
-                    .x_desc("visible window")
-                    .y_desc("value")
+                let y_label_style = fit_preview_raster_y_labels(
+                    y_label_style,
+                    y_label_width,
+                    chart.as_coord_spec().y_spec(),
+                    y_labels,
+                    y_label,
+                );
+                let mut mesh = chart.configure_mesh();
+                if y_title {
+                    mesh.y_desc("value");
+                }
+                mesh.x_desc("visible window")
                     .x_labels(1)
                     .x_label_formatter(&|_| "series".to_string())
-                    .y_label_formatter(&|value| axis_label(y_axis_scale, *value))
+                    .y_labels(y_labels)
+                    .set_tick_mark_size(LabelAreaPosition::Left, y_tick)
+                    .y_label_formatter(&|value| {
+                        preview_raster_y_label(y_label(value), &y_label_style, y_label_width)
+                    })
                     .x_label_style(
                         ("sans-serif", layout.x_label_font_size)
                             .into_font()
                             .color(&axis),
                     )
-                    .y_label_style(
-                        ("sans-serif", layout.y_label_font_size)
-                            .into_font()
-                            .color(&axis),
-                    )
+                    .y_label_style(y_label_style.clone())
                     .axis_style(ShapeStyle::from(&axis).stroke_width(2))
                     .light_line_style(grid.mix(0.35))
                     .bold_line_style(grid.mix(0.55))
@@ -1493,7 +1761,7 @@ pub fn render_image_chart(
                 |(min, max), value| (min.min(value), max.max(value)),
             );
             if let Some((min, max)) = normalized_log_axis_bounds(raw_min, raw_max) {
-                draw_box_plot!((min..max).log_scale());
+                draw_box_plot!(preview_log_y_range(min, max, y_labels));
             } else {
                 draw_box_plot!(summary.value_min..summary.value_max);
             }
@@ -1504,11 +1772,18 @@ pub fn render_image_chart(
             .map_err(|e| AppError::DrawingError(format!("Error presenting chart: {}", e)))?;
         return Ok(());
     }
-    let root = BitMapBackend::with_buffer(buffer, (width, height)).into_drawing_area();
-    root.margin(10, 10, 10, 10);
+    let layout = preview_chart_layout(
+        width,
+        height,
+        data_preview.min..data_preview.max,
+        PreviewYAxisLayout::Raster,
+    )
+    .ok_or_else(preview_chart_too_small)?;
+    let (y_label_style, y_labels, y_tick) = preview_raster_y_axis(layout, height, &axis);
+    let (y_label_width, _) = preview_raster_y_label_space(layout, y_tick, false);
+    let root = PreviewBitmap::new(buffer, (width, height), is_cancelled).into_drawing_area();
     root.fill(&plot_bg)
         .map_err(|e| AppError::DrawingError(format!("Error filling background: {}", e)))?;
-    let layout = preview_chart_layout(width, height, data_preview.max);
     let x_log_bounds = (x_axis_scale == ChartAxisScale::Logarithmic)
         .then(|| preview_effective_x_domain(&data_preview, viewport, x_min, true))
         .flatten();
@@ -1522,39 +1797,45 @@ pub fn render_image_chart(
                 .build_cartesian_2d($x, $y)
                 .map_err(|e| AppError::DrawingError(format!("Error building chart: {}", e)))?;
 
+            let y_label = |value: &f64| axis_label($y_scale, *value);
+            let y_label_style = fit_preview_raster_y_labels(
+                y_label_style,
+                y_label_width,
+                chart.as_coord_spec().y_spec(),
+                y_labels,
+                y_label,
+            );
             chart
                 .configure_mesh()
                 .x_label_formatter(&|value| axis_label($x_scale, *value))
-                .y_label_formatter(&|value| axis_label($y_scale, *value))
+                .y_labels(y_labels)
+                .set_tick_mark_size(LabelAreaPosition::Left, y_tick)
+                .y_label_formatter(&|value| {
+                    preview_raster_y_label(y_label(value), &y_label_style, y_label_width)
+                })
                 .x_label_style(
                     ("sans-serif", layout.x_label_font_size)
                         .into_font()
                         .color(&axis),
                 )
-                .y_label_style(
-                    ("sans-serif", layout.y_label_font_size)
-                        .into_font()
-                        .color(&axis),
-                )
+                .y_label_style(y_label_style.clone())
                 .axis_style(ShapeStyle::from(&axis).stroke_width(2))
                 .light_line_style(grid.mix(0.35))
                 .bold_line_style(grid.mix(0.55))
                 .draw()
                 .map_err(|e| AppError::DrawingError(format!("Error drawing mesh: {}", e)))?;
 
-            let data = data_preview
-                .data
-                .iter()
-                .map(|(x, y)| {
-                    (
-                        transformed_scale_value($x_scale, x_min + *x),
-                        transformed_scale_value($y_scale, *y),
-                    )
-                })
-                .collect::<Vec<_>>();
+            let project_point = |(x, y)| {
+                let point = (
+                    transformed_scale_value($x_scale, x_min + x),
+                    transformed_scale_value($y_scale, y),
+                );
+                (!$log_x || point.0 > 0.0).then_some(point)
+            };
             if matches!(mode, PreviewChartMode::Line) {
+                let points = collect_preview_path(&data_preview.data, project_point, is_cancelled)?;
                 let line_series = plotters::prelude::LineSeries::new(
-                    data.iter().copied().filter(|(x, _)| !$log_x || *x > 0.0),
+                    points,
                     ShapeStyle::from(&line).stroke_width(3),
                 );
                 chart.draw_series(line_series).map_err(|e| {
@@ -1564,9 +1845,11 @@ pub fn render_image_chart(
             if matches!(mode, PreviewChartMode::Scatter) {
                 chart
                     .draw_series(
-                        data.iter()
+                        data_preview
+                            .data
+                            .iter()
                             .copied()
-                            .filter(|(x, _)| !$log_x || *x > 0.0)
+                            .filter_map(project_point)
                             .map(|point| {
                                 plotters::prelude::Circle::new(
                                     point,
@@ -1634,21 +1917,21 @@ pub fn render_image_chart(
                             }
                         }
                     }
-                    let roi_points = data[start..=end]
-                        .iter()
-                        .copied()
-                        .filter(|(x, _)| !$log_x || *x > 0.0)
-                        .map(|(x, y)| {
+                    let roi_data = &data_preview.data[start..=end];
+                    let project_roi_point = |point| {
+                        project_point(point).map(|(x, y)| {
                             (
                                 transformed_scale_value($x_scale, x),
                                 transformed_scale_value($y_scale, y),
                             )
                         })
-                        .collect::<Vec<_>>();
+                    };
                     if roi.selection_count >= 2 && matches!(mode, PreviewChartMode::Line) {
+                        let points =
+                            collect_preview_path(roi_data, project_roi_point, is_cancelled)?;
                         chart
                             .draw_series(plotters::prelude::LineSeries::new(
-                                roi_points.iter().copied(),
+                                points,
                                 ShapeStyle::from(&roi_line).stroke_width(5),
                             ))
                             .map_err(|e| {
@@ -1659,13 +1942,17 @@ pub fn render_image_chart(
                         || matches!(mode, PreviewChartMode::Scatter)
                     {
                         chart
-                            .draw_series(roi_points.into_iter().map(|point| {
-                                plotters::prelude::Circle::new(
-                                    point,
-                                    PREVIEW_SELECTED_POINT_MARKER_RADIUS,
-                                    ShapeStyle::from(&roi_line).filled(),
-                                )
-                            }))
+                            .draw_series(
+                                roi_data.iter().copied().filter_map(project_roi_point).map(
+                                    |point| {
+                                        plotters::prelude::Circle::new(
+                                            point,
+                                            PREVIEW_SELECTED_POINT_MARKER_RADIUS,
+                                            ShapeStyle::from(&roi_line).filled(),
+                                        )
+                                    },
+                                ),
+                            )
                             .map_err(|e| {
                                 AppError::DrawingError(format!("Error drawing roi points: {}", e))
                             })?;
@@ -1706,14 +1993,14 @@ pub fn render_image_chart(
             ),
             (None, true) => draw_xy_chart!(
                 viewport.x_min..viewport.x_max,
-                (viewport.y_min..viewport.y_max).log_scale(),
+                preview_log_y_range(viewport.y_min, viewport.y_max, y_labels),
                 false,
                 ChartAxisScale::Linear,
                 ChartAxisScale::Linear
             ),
             (Some((x_min, x_max)), true) => draw_xy_chart!(
                 (x_min..x_max).log_scale(),
-                (viewport.y_min..viewport.y_max).log_scale(),
+                preview_log_y_range(viewport.y_min, viewport.y_max, y_labels),
                 true,
                 ChartAxisScale::Linear,
                 ChartAxisScale::Linear
@@ -1731,7 +2018,7 @@ pub fn render_image_chart(
 mod tests {
     use super::{
         preview_chart_plot_area, preview_effective_x_domain, preview_visible_points,
-        preview_windowed_values, preview_x_axis_max,
+        preview_windowed_values, preview_x_axis_max, PreviewYAxisLayout,
     };
     use crate::data::DatasetPlotingData;
     use crate::ui::state::{
@@ -1950,6 +2237,338 @@ mod tests {
         }
     }
 
+    fn raster_preview(
+        width: u32,
+        height: u32,
+        mode: super::PreviewChartMode,
+        y_scale: super::ChartAxisScale,
+        data: DatasetPlotingData,
+    ) -> Result<Vec<u8>, crate::error::AppError> {
+        let mut pixels = vec![0; (width * height * 3) as usize];
+        super::render_image_chart(
+            &mut pixels,
+            width,
+            height,
+            0.0,
+            data,
+            mode,
+            super::ChartAxisScale::Linear,
+            y_scale,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Ok(pixels)
+    }
+
+    fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> &[u8] {
+        let offset = ((y * width + x) * 3) as usize;
+        &pixels[offset..offset + 3]
+    }
+
+    fn assert_y_tick_glyphs(pixels: &[u8], width: u32, plot: Rect) {
+        let axis = crate::configure::rgb_channels(crate::configure::themed_color(|colors| {
+            colors.chart.axis
+        }));
+        let bg = pixel(pixels, width, 0, 0);
+        let axis = [axis.0, axis.1, axis.2];
+        let (plot_x, plot_top, plot_bottom) = (
+            u32::from(plot.x),
+            u32::from(plot.y),
+            u32::from(plot.bottom()),
+        );
+        // Expect the line to border the same plot area reported to the mouse.
+        let axis_ink = (plot_top + 10..plot_bottom - 10)
+            .filter(|&y| pixel(pixels, width, plot_x - 2, y) == axis)
+            .count();
+        assert!(axis_ink > usize::from(plot.height / 2));
+        // Skip the ends of the plot, where Plotters can crop endpoint labels.
+        let ticks = (plot_top + 15..plot_bottom - 15)
+            .filter(|&y| {
+                pixel(pixels, width, plot_x - 4, y) == axis
+                    && pixel(pixels, width, plot_x - 4, y - 1) != axis
+            })
+            .collect::<Vec<_>>();
+        assert!(ticks.len() >= 3, "too few y tick marks: {ticks:?}");
+        for tick in ticks {
+            // This lies left of the axis and its strokes, and outside the grid.
+            assert!(
+                (tick - 8..=tick + 8)
+                    .any(|y| { (0..plot_x - 7).any(|x| pixel(pixels, width, x, y) != bg) }),
+                "missing y tick glyphs at pixel row {tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn raster_preview_labels_million_scale_y_ticks() {
+        let _serial = crate::test_support::serial_test_guard();
+        let (width, height) = (1176, 480);
+        let (min, length) = (6_946_750.0, 42_055);
+        let max = min + (length - 1) as f64;
+        let data = DatasetPlotingData {
+            data: (0..length).map(|i| (i as f64, min + i as f64)).collect(),
+            length,
+            min,
+            max,
+        };
+        let outer = Rect::new(0, 0, width as u16, height as u16);
+        let plot = preview_chart_plot_area(outer, (1, 1), min..max, PreviewYAxisLayout::Raster)
+            .expect("plot hitbox");
+        let pixels = raster_preview(
+            width,
+            height,
+            super::PreviewChartMode::Line,
+            super::ChartAxisScale::Linear,
+            data,
+        )
+        .expect("render large-offset line");
+        assert_y_tick_glyphs(&pixels, width, plot);
+    }
+
+    #[test]
+    fn raster_preview_fits_zoomed_ticks_without_moving_the_hitbox() {
+        let _serial = crate::test_support::serial_test_guard();
+        let (width, height) = (320, 256);
+        let data = sample_preview(11);
+        let outer = Rect::new(0, 0, width as u16, height as u16);
+        let mut state = renderer_state();
+        state.image_protocol_enabled = true;
+        state.image_cell_size = (1, 1);
+        let plot =
+            super::preview_chart_interaction_plot_area(&state, outer, &data).expect("plot hitbox");
+        let viewport = PreviewChartViewport {
+            x_min: 0.0,
+            x_max: 10.0,
+            y_min: 0.120,
+            y_max: 0.128,
+        };
+        state.chart_preview_state.viewport = Some(viewport);
+        assert_eq!(
+            super::preview_chart_interaction_plot_area(&state, outer, &data),
+            Some(plot)
+        );
+        let mut pixels = vec![0; (width * height * 3) as usize];
+        super::render_image_chart(
+            &mut pixels,
+            width,
+            height,
+            0.0,
+            data,
+            super::PreviewChartMode::Line,
+            super::ChartAxisScale::Linear,
+            super::ChartAxisScale::Linear,
+            Some(viewport),
+            None,
+            None,
+            None,
+        )
+        .expect("render zoomed line");
+        assert_y_tick_glyphs(&pixels, width, plot);
+    }
+
+    #[test]
+    fn raster_preview_modes_can_be_cancelled_after_drawing_starts() {
+        let _serial = crate::test_support::serial_test_guard();
+        let (width, height) = (80, 64);
+        for mode in [
+            super::PreviewChartMode::Line,
+            super::PreviewChartMode::Scatter,
+            super::PreviewChartMode::Histogram,
+            super::PreviewChartMode::BoxPlot,
+        ] {
+            let mut pixels = vec![0xa5; (width * height * 3) as usize];
+            let polls = std::cell::Cell::new(0);
+            let cancelled = || {
+                polls.set(polls.get() + 1);
+                polls.get() >= 12
+            };
+            let result = super::render_image_chart_cancellable(
+                &mut pixels,
+                width,
+                height,
+                0.0,
+                sample_preview(11),
+                mode,
+                super::ChartAxisScale::Linear,
+                super::ChartAxisScale::Linear,
+                None,
+                None,
+                None,
+                None,
+                &cancelled,
+            );
+            assert!(
+                matches!(
+                    &result,
+                    Err(super::AppError::DrawingError(message))
+                        if message.contains("preview drawing cancelled")
+                ),
+                "{mode:?}: {result:?}"
+            );
+            assert!(pixels.iter().any(|&channel| channel != 0xa5), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn raster_preview_y_axis_is_visible_in_narrow_panes() {
+        let _serial = crate::test_support::serial_test_guard();
+        let axis = crate::configure::rgb_channels(crate::configure::themed_color(|colors| {
+            colors.chart.axis
+        }));
+        let bg = crate::configure::rgb_channels(crate::configure::themed_color(|colors| {
+            colors.chart.plot_bg
+        }));
+        for width in [80, 50, 24] {
+            let height = 64;
+            for mode in [
+                super::PreviewChartMode::Line,
+                super::PreviewChartMode::Scatter,
+                super::PreviewChartMode::Histogram,
+                super::PreviewChartMode::BoxPlot,
+            ] {
+                let pixels = raster_preview(
+                    width,
+                    height,
+                    mode,
+                    super::ChartAxisScale::Linear,
+                    sample_preview(11),
+                )
+                .expect("render preview");
+                let axis_x = (0..width)
+                    .find(|&x| {
+                        // Point markers can cover some of the stroke at the plot edge.
+                        (8..32)
+                            .filter(|&y| pixel(&pixels, width, x, y) == [axis.0, axis.1, axis.2])
+                            .count()
+                            >= 14
+                    })
+                    .unwrap_or_else(|| panic!("no vertical axis in {width}x{height} {mode:?}"));
+                if mode == super::PreviewChartMode::Scatter {
+                    let outer = Rect::new(5, 7, width as u16, height as u16);
+                    let plot = preview_chart_plot_area(
+                        outer,
+                        (1, 1),
+                        0.0..10.0,
+                        PreviewYAxisLayout::Raster,
+                    )
+                    .expect("plot hitbox");
+                    // In 1px cells the plot starts just after the two-pixel axis stroke.
+                    assert!((axis_x + 1..=axis_x + 2).contains(&u32::from(plot.x - outer.x)));
+                }
+                let labels_visible = (0..axis_x.saturating_sub(6))
+                    .any(|x| (0..32).any(|y| pixel(&pixels, width, x, y) != [bg.0, bg.1, bg.2]));
+                assert_eq!(
+                    labels_visible,
+                    width >= 50,
+                    "labels in {width}x{height} {mode:?}"
+                );
+                if width >= 50 {
+                    assert!(
+                        (2..44)
+                            .any(|y| pixel(&pixels, width, axis_x - 2, y)
+                                == [axis.0, axis.1, axis.2]),
+                        "missing y tick stroke in {width}x{height} {mode:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_preview_log_y_axis_labels_a_range_between_powers_of_ten() {
+        let _serial = crate::test_support::serial_test_guard();
+        let (width, height) = (80, 64);
+        let bg = crate::configure::rgb_channels(crate::configure::themed_color(|colors| {
+            colors.chart.plot_bg
+        }));
+        for mode in [
+            super::PreviewChartMode::Scatter,
+            super::PreviewChartMode::BoxPlot,
+        ] {
+            let data = DatasetPlotingData {
+                data: vec![(0.0, 2.0), (1.0, 2.2), (2.0, 2.8), (3.0, 3.0)],
+                length: 4,
+                min: 2.0,
+                max: 3.0,
+            };
+            let pixels = raster_preview(
+                width,
+                height,
+                mode,
+                super::ChartAxisScale::Logarithmic,
+                data,
+            )
+            .expect("render narrow log range");
+            for rows in [1..11, 39..51] {
+                assert!(
+                    rows.into_iter().any(|y| {
+                        (6..23).any(|x| pixel(&pixels, width, x, y) != [bg.0, bg.1, bg.2])
+                    }),
+                    "missing log bound label in {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn too_small_raster_preview_has_no_plot_hitbox() {
+        let _serial = crate::test_support::serial_test_guard();
+        for (width, height) in [(23, 64), (80, 15)] {
+            let error = raster_preview(
+                width,
+                height,
+                super::PreviewChartMode::Line,
+                super::ChartAxisScale::Linear,
+                sample_preview(11),
+            )
+            .expect_err("no chart fits");
+            assert!(error.to_string().contains(super::PREVIEW_CHART_TOO_SMALL));
+            assert_eq!(
+                preview_chart_plot_area(
+                    Rect::new(5, 7, width as u16, height as u16),
+                    (1, 1),
+                    0.0..10.0,
+                    PreviewYAxisLayout::Raster,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn short_text_preview_y_axis_shows_both_bounds() {
+        let _serial = crate::test_support::serial_test_guard();
+        let mut state = renderer_state();
+        for height in [3, 2, 1] {
+            let mut terminal = Terminal::new(TestBackend::new(24, height)).expect("test terminal");
+            terminal
+                .draw(|f| {
+                    let preview = sample_preview(11);
+                    super::sync_direct_chart_preview(&mut state, f.area(), &preview, 0.0);
+                    super::render_chart_widget(f, &f.area(), &state, preview, 0.0);
+                })
+                .expect("draw short chart");
+            let buffer = terminal.backend().buffer();
+            if height == 1 {
+                assert_eq!(buffer[(0, 0)].symbol(), "P");
+                assert_eq!(state.chart_preview_state.last_plot_area, None);
+                continue;
+            }
+            assert_eq!(
+                state.chart_preview_state.last_plot_area,
+                Some(Rect::new(3, 0, 21, height))
+            );
+            assert_eq!(buffer[(0, 0)].symbol(), "1");
+            assert_eq!(buffer[(1, 0)].symbol(), "0");
+            assert_eq!(buffer[(0, height - 1)].symbol(), "0");
+            for y in 0..height {
+                assert_eq!(buffer[(2, y)].symbol(), "│");
+            }
+        }
+    }
+
     #[test]
     fn preview_x_axis_max_uses_last_point_index_for_multiple_points() {
         let preview = DatasetPlotingData {
@@ -2044,8 +2663,13 @@ mod tests {
 
     #[test]
     fn preview_chart_plot_area_accounts_for_axis_offsets() {
-        let plot_area =
-            preview_chart_plot_area(Rect::new(10, 4, 40, 20), (8, 16), 1234.0).expect("plot area");
+        let plot_area = preview_chart_plot_area(
+            Rect::new(10, 4, 40, 20),
+            (8, 16),
+            0.0..1234.0,
+            PreviewYAxisLayout::Raster,
+        )
+        .expect("plot area");
         assert!(plot_area.x > 10);
         assert!(plot_area.y >= 4);
         assert!(plot_area.width < 40);
@@ -2054,8 +2678,13 @@ mod tests {
 
     #[test]
     fn preview_chart_plot_area_keeps_multiple_rows_in_short_panels() {
-        let plot_area =
-            preview_chart_plot_area(Rect::new(0, 0, 40, 4), (8, 16), 1234.0).expect("plot area");
+        let plot_area = preview_chart_plot_area(
+            Rect::new(0, 0, 40, 4),
+            (8, 16),
+            0.0..1234.0,
+            PreviewYAxisLayout::Raster,
+        )
+        .expect("plot area");
         assert!(plot_area.height >= 2);
     }
 }

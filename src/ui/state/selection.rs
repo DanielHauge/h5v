@@ -88,6 +88,9 @@ impl AppState<'_> {
     }
 
     pub fn select_tree_view_cursor(&mut self, cursor: usize) {
+        if self.tree_view_cursor != cursor {
+            self.chart_preview_state.cancel_loading();
+        }
         apply_tree_view_selection(
             cursor,
             &mut self.tree_view_cursor,
@@ -181,6 +184,9 @@ impl AppState<'_> {
         {
             if !matches!(item.node.borrow().node, Node::Dataset(_, _)) {
                 self.pending_tree_selection_state = None;
+            }
+            if self.tree_view_cursor != index {
+                self.chart_preview_state.cancel_loading();
             }
             self.tree_view_cursor = index;
             self.request_selected_navigation_data();

@@ -29,24 +29,21 @@ use crate::{
     ui::{
         app::{AppEvent, ImageLoadedResult},
         page_scroll::render_position_scroll,
-        preview::chart::{preview_chart_data_bounds, render_image_chart, MAX_PAGE_SIZE},
+        preview::chart::{preview_chart_data_bounds, MAX_PAGE_SIZE},
         state::{
-            AppState, ChartPreviewLoadRequest, ChartPreviewSource, ClipboardImageData,
-            DatasetImageLoadRequest, ImageLoadKey, ImageWindowAxis, ImageWindowState, ImgState,
-            PageType, RawImageLoadRequest, VarLenImageLoadRequest,
+            AppState, ChartPreviewSource, ClipboardImageData, DatasetImageLoadRequest,
+            ImageLoadKey, ImageWindowAxis, ImageWindowState, ImgState, PageType,
+            RawImageLoadRequest, VarLenImageLoadRequest,
         },
     },
 };
 
 mod workers;
-use super::pipeline::{
-    clipboard_image_from_dynamic, send_chart_failure, send_chart_success, send_image_failure,
-    send_image_success,
-};
+use super::pipeline::{clipboard_image_from_dynamic, send_image_failure, send_image_success};
 
 pub(crate) use workers::{
-    handle_chartpreview_load, handle_chartpreview_resize, handle_image_load, handle_image_resize,
-    handle_imagefs_load, handle_imagefsvlen_load, ImageResizeResult,
+    handle_chartpreview_load, handle_image_load, handle_image_resize, handle_imagefs_load,
+    handle_imagefsvlen_load, ImageResizeResult,
 };
 const SMART_IMAGE_WINDOW_MIN_CLIPPED_FRACTION: f32 = 0.5;
 const IMAGE_CHROME_SCROLL_WIDTH: u16 = 2;

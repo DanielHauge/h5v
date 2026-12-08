@@ -335,7 +335,11 @@ fn copy_chart_preview(
     selection: PreviewSelection,
     data_preview: crate::data::DatasetPlotingData,
 ) -> Result<EventResult, AppError> {
-    if let Some(chart_area) = state.chart_preview_state.last_chart_area {
+    if let Some(chart_area) = state
+        .chart_preview_state
+        .last_chart_area
+        .filter(|_| state.chart_preview_state.pending_key.is_none())
+    {
         if state.chart_preview_state.current_request_key()
             == Some(crate::ui::state::ChartPreviewKey {
                 ds_path: ds_path.to_string(),
@@ -689,6 +693,7 @@ fn apply_content_edit_request(
         return Ok(EventResult::Continue);
     }
 
+    state.chart_preview_state.cancel_loading();
     write_dataset_value_from_text(
         &request.dataset,
         &request.meta,
@@ -696,15 +701,7 @@ fn apply_content_edit_request(
         &edited_content,
     )?;
 
-    state.chart_preview_state.ds_loaded = None;
-    state.chart_preview_state.ds_selection = None;
-    state.chart_preview_state.protocol = None;
-    state.chart_preview_state.clipboard_image = None;
-    state.chart_preview_state.error = None;
-    state.chart_preview_state.rendered_mode = None;
-    state.chart_preview_state.rendered_viewport = None;
-    state.chart_preview_state.rendered_size = None;
-    state.chart_preview_state.pending_key = None;
+    state.chart_preview_state.clear_rendered_preview();
     state.chart_preview_state.cached_previews.clear();
     state.chart_preview_state.reset_viewport();
     state.img_state.invalidate();

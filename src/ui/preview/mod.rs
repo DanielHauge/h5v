@@ -523,15 +523,7 @@ pub fn render_preview(
                 if state.preview_expression_state.current_key.as_ref() != Some(&current_key)
                     && state.preview_expression_state.pending_key.as_ref() != Some(&current_key)
                 {
-                    state.chart_preview_state.ds_loaded = None;
-                    state.chart_preview_state.protocol = None;
-                    state.chart_preview_state.clipboard_image = None;
-                    state.chart_preview_state.error = None;
-                    state.chart_preview_state.ds_selection = None;
-                    state.chart_preview_state.rendered_mode = None;
-                    state.chart_preview_state.rendered_viewport = None;
-                    state.chart_preview_state.rendered_size = None;
-                    state.chart_preview_state.pending_key = None;
+                    state.chart_preview_state.clear_rendered_preview();
                     state.chart_preview_state.cached_previews.clear();
                     state.chart_preview_state.reset_viewport();
                     state.preview_expression_state.current_key = None;

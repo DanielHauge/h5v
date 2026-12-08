@@ -1,12 +1,21 @@
 use std::{
     collections::{HashSet, VecDeque},
     io::BufReader,
-    sync::mpsc::Sender,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use hdf5_metno::{ByteReader, Dataset};
 use ratatui::layout::Rect;
-use ratatui_image::thread::{ResizeRequest, ThreadProtocol};
+use ratatui_image::{
+    picker::Picker,
+    protocol::StatefulProtocol,
+    thread::{ResizeRequest, ThreadProtocol},
+};
 
 use crate::{
     data::{DatasetPlotingData, PreviewSelection},
@@ -146,13 +155,48 @@ mod viewport;
 pub const PREVIEW_CHART_VISIBLE_POINT_LIMIT: usize = 50;
 pub const MIN_PREVIEW_CHART_WIDTH: u16 = 10;
 pub const MIN_PREVIEW_CHART_HEIGHT: u16 = 4;
+const CHART_PREVIEW_LOADING_DELAY: Duration = Duration::from_millis(500);
 
 pub struct ChartPreviewLoadRequest {
+    pub token: ChartPreviewToken,
     pub key: ChartPreviewKey,
     pub source: ChartPreviewSource,
     pub page_state: PageState,
-    pub width: u16,
-    pub height: u16,
+    pub picker: Picker,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum ChartPreviewWork {
+    Load(ChartPreviewLoadRequest),
+    Drain(Sender<()>),
+}
+
+/// Attempt identity is independent of the render key: A → B → A issues a new token.
+#[derive(Clone, Default)]
+pub struct ChartPreviewToken(Arc<AtomicBool>);
+
+impl ChartPreviewToken {
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub struct ChartPreviewAttempt {
+    key: ChartPreviewKey,
+    token: ChartPreviewToken,
+    last_seen_frame: Option<usize>,
+    loading_deadline: Instant,
+    loading_shown: bool,
+}
+
+impl Drop for ChartPreviewAttempt {
+    fn drop(&mut self) {
+        self.token.0.store(true, Ordering::Relaxed);
+    }
 }
 
 pub enum ChartPreviewSource {
@@ -166,6 +210,11 @@ pub enum ChartPreviewSource {
         selection: PreviewSelection,
     },
     Precomputed {
+        data_preview: DatasetPlotingData,
+    },
+    Cached {
+        clipboard_image: ClipboardImageData,
+        data_bounds: PreviewChartViewport,
         data_preview: DatasetPlotingData,
     },
 }
@@ -182,7 +231,7 @@ pub struct ChartPreviwState {
     pub x_axis_scale: ChartAxisScale,
     pub y_axis_scale: ChartAxisScale,
     pub ds_loaded: Option<String>,
-    pub protocol: Option<ThreadProtocol>,
+    pub protocol: Option<StatefulProtocol>,
     pub clipboard_image: Option<ClipboardImageData>,
     pub error: Option<String>,
     pub ds_selection: Option<PreviewSelection>,
@@ -190,9 +239,8 @@ pub struct ChartPreviwState {
     pub rendered_viewport: Option<PreviewChartViewport>,
     pub rendered_roi: Option<PreviewChartRoi>,
     pub rendered_size: Option<(u16, u16)>,
-    pub pending_key: Option<ChartPreviewKey>,
-    pub tx_resize_chartpreview: Sender<ResizeRequest>,
-    pub tx_load_chartpreview: Sender<ChartPreviewLoadRequest>,
+    pub pending_key: Option<ChartPreviewAttempt>,
+    pub tx_load_chartpreview: Sender<ChartPreviewWork>,
     pub cached_previews: VecDeque<CachedChartPreview>,
     pub viewport: Option<PreviewChartViewport>,
     pub data_bounds: Option<PreviewChartViewport>,
@@ -222,7 +270,6 @@ mod log_scale_tests {
 
     #[test]
     fn raw_zero_x_does_not_reset_requested_preview_log_scale() {
-        let (resize_tx, _) = channel();
         let (load_tx, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -238,7 +285,6 @@ mod log_scale_tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview: resize_tx,
             tx_load_chartpreview: load_tx,
             cached_previews: VecDeque::new(),
             viewport: None,
@@ -584,7 +630,6 @@ mod tests {
     }
 
     pub(super) fn chart_state() -> ChartPreviwState {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -600,7 +645,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -619,7 +663,6 @@ mod tests {
 
     #[test]
     fn chart_preview_cache_touches_existing_entries() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -635,7 +678,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -678,7 +720,6 @@ mod tests {
 
     #[test]
     fn chart_preview_cache_respects_capacity() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -694,7 +735,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -748,7 +788,6 @@ mod tests {
 
     #[test]
     fn chart_preview_begin_loading_retains_active_preview() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -764,7 +803,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -788,12 +826,76 @@ mod tests {
         assert_eq!(state.rendered_viewport, None);
         assert_eq!(state.clipboard_image, Some(clipboard_image(9)));
         assert!(state.error.is_none());
-        assert_eq!(state.pending_key, Some(key));
+        assert!(state.observe_request(&key, 0));
+    }
+
+    #[test]
+    fn chart_preview_indicator_appears_at_500_ms_and_wakes_only_once() {
+        let mut state = chart_state();
+        let key = preview_key("slow");
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(500);
+        state.begin_loading_at(key.clone(), now);
+        assert!(state.observe_request(&key, 1));
+
+        assert_eq!(state.loading_wakeup(), Some(deadline));
+        assert!(!state.show_loading_indicator(1, now + Duration::from_millis(499)));
+        assert!(!state.show_loading_indicator(2, deadline));
+        assert_eq!(state.loading_wakeup(), Some(deadline));
+
+        assert!(state.show_loading_indicator(1, deadline));
+        assert!(state.observe_request(&key, 2));
+        assert!(state.show_loading_indicator(2, deadline + Duration::from_secs(1)));
+        assert!(state.loading_wakeup().is_none());
+    }
+
+    #[test]
+    fn chart_preview_indicator_does_not_carry_over_to_a_new_attempt() {
+        let mut state = chart_state();
+        let old_key = preview_key("old");
+        let new_key = preview_key("new");
+        let now = Instant::now();
+        let old = state.begin_loading_at(old_key.clone(), now);
+        assert!(state.observe_request(&old_key, 1));
+        let later = now + Duration::from_millis(500);
+        assert!(state.show_loading_indicator(1, later));
+
+        // A key change during debounce has no pending attempt, even after the old deadline.
+        assert!(!state.observe_request(&new_key, 2));
+        assert!(old.is_cancelled());
+        assert!(!state.show_loading_indicator(2, later));
+        assert!(state.loading_wakeup().is_none());
+
+        state.begin_loading_at(new_key.clone(), later);
+        assert!(state.observe_request(&new_key, 3));
+        assert!(state.finish_loading(&old).is_none());
+        assert_eq!(
+            state.loading_wakeup(),
+            Some(later + Duration::from_millis(500))
+        );
+        assert!(!state.show_loading_indicator(3, later));
+        state.cancel_loading();
+        assert!(state.loading_wakeup().is_none());
+        assert!(!state.show_loading_indicator(3, later + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn chart_preview_unseen_request_is_cancelled_when_preview_is_hidden() {
+        let mut state = chart_state();
+        let key = preview_key("visible");
+        let token = state.begin_loading(key.clone());
+        assert!(state.observe_request(&key, 1));
+        state.cancel_unseen_request(1);
+        assert!(!token.is_cancelled());
+
+        state.cancel_unseen_request(2);
+        assert!(token.is_cancelled());
+        assert!(state.pending_key.is_none());
+        assert!(state.current_request_key().is_none());
     }
 
     #[test]
     fn chart_preview_current_request_key_tracks_rendered_viewport() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let viewport = PreviewChartViewport {
             x_min: 1.0,
@@ -819,7 +921,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -928,7 +1029,6 @@ mod tests {
 
     #[test]
     fn chart_preview_sync_selection_identity_clears_existing_viewport() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let key = preview_key("same");
         let mut state = ChartPreviwState {
@@ -945,7 +1045,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(bounds()),
@@ -975,7 +1074,6 @@ mod tests {
 
     #[test]
     fn chart_preview_zoom_with_anchor_creates_explicit_viewport() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -991,7 +1089,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -1019,7 +1116,6 @@ mod tests {
 
     #[test]
     fn chart_preview_zoom_with_anchor_clears_roi() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1035,7 +1131,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -1067,7 +1162,6 @@ mod tests {
 
     #[test]
     fn chart_preview_drag_updates_viewport_before_mouse_up() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let initial_viewport = PreviewChartViewport {
             x_min: 2.0,
@@ -1089,7 +1183,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(initial_viewport),
@@ -1119,7 +1212,6 @@ mod tests {
 
     #[test]
     fn chart_preview_roi_coarse_clicks_cycle_from_first_to_second_to_clear() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1135,7 +1227,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(PreviewChartViewport {
@@ -1182,7 +1273,6 @@ mod tests {
 
     #[test]
     fn chart_preview_zoom_to_roi_allows_single_selection() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1198,7 +1288,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: None,
@@ -1231,7 +1320,6 @@ mod tests {
 
     #[test]
     fn chart_preview_starts_drag_when_points_are_not_selectable() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1247,7 +1335,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(PreviewChartViewport {
@@ -1284,7 +1371,6 @@ mod tests {
 
     #[test]
     fn chart_preview_blocks_drag_when_precise_points_are_visible() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1300,7 +1386,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(PreviewChartViewport {
@@ -1342,7 +1427,6 @@ mod tests {
 
     #[test]
     fn chart_preview_clear_roi_or_zoom_prefers_roi() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1358,7 +1442,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(bounds()),
@@ -1388,7 +1471,6 @@ mod tests {
 
     #[test]
     fn preview_chart_mode_cycle_clears_roi_for_statistical_modes() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Line,
@@ -1404,7 +1486,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(bounds()),
@@ -1436,7 +1517,6 @@ mod tests {
 
     #[test]
     fn preview_chart_histogram_mode_disables_zoom_and_roi_interactions() {
-        let (tx_resize_chartpreview, _) = channel();
         let (tx_load_chartpreview, _) = channel();
         let mut state = ChartPreviwState {
             mode: PreviewChartMode::Histogram,
@@ -1452,7 +1532,6 @@ mod tests {
             rendered_roi: None,
             rendered_size: None,
             pending_key: None,
-            tx_resize_chartpreview,
             tx_load_chartpreview,
             cached_previews: Default::default(),
             viewport: Some(bounds()),

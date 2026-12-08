@@ -1719,6 +1719,7 @@ dependencies = [
  "ndarray",
  "parquet",
  "plotters",
+ "plotters-backend",
  "ratatui",
  "ratatui-image",
  "rust_xlsxwriter",

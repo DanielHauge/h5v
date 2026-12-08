@@ -113,15 +113,7 @@ fn clear_preview_state(state: &mut AppState<'_>, snapshot: &ReloadSnapshot) {
     state.img_state.invalidate();
     state.img_state.idx_loaded = -1;
     state.img_state.idx_to_load = snapshot.img_idx_to_load;
-    state.chart_preview_state.ds_loaded = None;
-    state.chart_preview_state.protocol = None;
-    state.chart_preview_state.clipboard_image = None;
-    state.chart_preview_state.error = None;
-    state.chart_preview_state.ds_selection = None;
-    state.chart_preview_state.rendered_mode = None;
-    state.chart_preview_state.rendered_viewport = None;
-    state.chart_preview_state.rendered_size = None;
-    state.chart_preview_state.pending_key = None;
+    state.chart_preview_state.clear_rendered_preview();
     state.chart_preview_state.cached_previews.clear();
     state.chart_preview_state.reset_viewport();
     state.preview_expression_state.current_key = None;
@@ -151,12 +143,14 @@ fn placeholder_root(path: &str) -> Rc<RefCell<h5f::H5FNode>> {
 }
 
 pub(super) fn reload_current_file(state: &mut AppState<'_>, write: bool) -> Result<String> {
+    state.chart_preview_state.cancel_loading();
     state.tree_load_generation = state.tree_load_generation.wrapping_add(1);
     state.navigation_generation = state.navigation_generation.wrapping_add(1);
     state.drain_tree_loads();
     state.drain_navigation_loads();
     state.drain_content_previews();
     state.drain_matrix_viewports();
+    state.chart_preview_state.drain_loads();
     let snapshot = snapshot_reload_state(state);
     let file_path = state.file_watch.path.clone();
     let linked = state.file_watch.linked;
