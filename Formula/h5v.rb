@@ -1,17 +1,17 @@
 class H5v < Formula
   desc "Terminal HDF5 viewer with matrix/chart/image previews"
   homepage "https://github.com/DanielHauge/h5v"
-  version "0.16.1"
+  version "0.17.0"
   license "Apache-2.0"
 
   on_macos do
-      url "https://github.com/DanielHauge/h5v/releases/download/v0.16.1/h5v-aarch64-apple-darwin-v0.16.1.tar.gz"
-      sha256 "8e4b14b0d02bd31514cd60ced60a3148d779a7acbdd687b6643db00d70f0ea7a"
+      url "https://github.com/DanielHauge/h5v/releases/download/v0.17.0/h5v-aarch64-apple-darwin-v0.17.0.tar.gz"
+      sha256 "1fe4ad5fb8efe8212f39450db6dd0f9a7116c7f91c136adcf65a11acc47ae3c3"
   end
 
   on_linux do
-    url "https://github.com/DanielHauge/h5v/releases/download/v0.16.1/h5v-x86_64-unknown-linux-gnu-v0.16.1.tar.gz"
-    sha256 "33a691b59ad566c513ed36b9b6a4ce186d4dcecc26f28cd34f955efa91656e55"
+    url "https://github.com/DanielHauge/h5v/releases/download/v0.17.0/h5v-x86_64-unknown-linux-gnu-v0.17.0.tar.gz"
+    sha256 "96fe1466df03bbb5798f7758d82dcb00e7c8fad47a6d2e432f1c628b8b48bd11"
   end
 
   def install
@@ -19,6 +19,6 @@ class H5v < Formula
   end
 
   test do
-    assert_match "HDF5 terminal viewer", shell_output("#{bin}/h5v --help")
+    assert_match "Version: #{version}", shell_output("#{bin}/h5v --help")
   end
 end

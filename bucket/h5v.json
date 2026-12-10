@@ -1,15 +1,15 @@
 {
-  "version": "0.16.1",
+  "version": "0.17.0",
   "description": "Terminal HDF5 viewer with matrix/chart/image previews, attributes, and scripting.",
   "homepage": "https://github.com/DanielHauge/h5v",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/DanielHauge/h5v/releases/download/v0.16.1/h5v-x86_64-pc-windows-msvc-v0.16.1.zip",
-      "hash": "4dff99f424a7e0941f0843e583fac48227c072e99f213753e4f24ea2fd634189"
+      "url": "https://github.com/DanielHauge/h5v/releases/download/v0.17.0/h5v-x86_64-pc-windows-msvc-v0.17.0.zip",
+      "hash": "40fd03f017184715f3ca4fc3b6fd81319aa5af7b248278b1833a76fc643543d2"
     }
   },
-  "extract_dir": "h5v-x86_64-pc-windows-msvc-v0.16.1",
+  "extract_dir": "h5v-x86_64-pc-windows-msvc-v0.17.0",
   "bin": "h5v.exe",
   "checkver": "github",
   "autoupdate": {
