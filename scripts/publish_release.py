@@ -153,8 +153,8 @@ def pages(repo, suffix, key=None):
     raise ValueError("pagination limit exceeded")
 
 
-def binary(repo, suffix):
-    return command(["gh", "api", "-H", "Accept: application/octet-stream",
+def binary(repo, suffix, *, accept="application/octet-stream"):
+    return command(["gh", "api", "-H", f"Accept: {accept}",
                     f"repos/{repo}/{suffix}"])
 
 
@@ -300,7 +300,7 @@ def candidate_artifact(repo, run_id, attempt, source_sha, *, durable=False):
 
 
 def artifact_payload(repo, artifact):
-    payload = binary(repo, f"actions/artifacts/{artifact['id']}/zip")
+    payload = binary(repo, f"actions/artifacts/{artifact['id']}/zip", accept="application/json")
     if artifact.get("digest") is not None:
         require(artifact["digest"] == f"sha256:{sha256(payload)}",
                 "artifact download digest mismatch")

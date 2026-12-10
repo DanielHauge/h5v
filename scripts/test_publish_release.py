@@ -195,10 +195,12 @@ class IdentityTests(Fixture):
         payload = self.zip()
         with patch.object(p, "api", side_effect=self.trusted_api), \
                 patch.object(p, "pages", return_value=[self.artifact(payload)]), \
-                patch.object(p, "binary", return_value=payload) as download:
+                patch.object(p.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, payload)) as run:
             result = p.load(REPO, "all", "123", "", self.work / "out", DISPATCH)
-            self.assertEqual(result, self.data)
-            download.assert_called_once_with(REPO, "actions/artifacts/77/zip")
+        self.assertEqual(result, self.data)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ["gh", "api", "-H", "Accept: application/json", f"repos/{REPO}/actions/artifacts/77/zip"])
         self.assertTrue(all(not kwargs for _, kwargs in self.calls))
 
     def test_exact_manual_attempt_does_not_resolve_latest(self):
@@ -238,7 +240,7 @@ class IdentityTests(Fixture):
         self.assertEqual(self.calls[0][0], "actions/runs/123/attempts/2")
         self.assertIn((f"compare/{SOURCE}...{DISPATCH}", {}), self.calls)
         self.assertIn("destination=all\npromote=true\n", output.read_text())
-        download.assert_called_once_with(REPO, "actions/artifacts/77/zip")
+        download.assert_called_once_with(REPO, "actions/artifacts/77/zip", accept="application/json")
 
     def test_ineligible_completion_rejected_before_api(self):
         for key, value in (("event", "push"), ("head_branch", "feature"), ("status", "requested"),
@@ -720,25 +722,23 @@ class PromotionTests(Fixture):
     def test_durable_manifest_compared_with_live_original_artifact(self):
         assets = self.assets()
         original = self.zip()
-        contents = {asset["id"]: (self.root / name).read_bytes() for name, asset in assets.items()}
-        artifact = {"id": 77, "name": "release-candidate-123-2", "expired": False,
-                    "digest": f"sha256:{p.sha256(original)}", "workflow_run": {
-                        "id": 123, "head_sha": SOURCE, "head_branch": "main"}}
         changed = copy.deepcopy(self.data)
         changed["files"]["release-notes.md"] = p.sha256(b"modified")
-        contents[assets[p.MANIFEST]["id"]] = json.dumps(changed).encode()
-
-        def download(repo, suffix):
-            return original if suffix.startswith("actions/") else contents[int(suffix.rsplit("/", 1)[1])]
+        responses = [subprocess.CompletedProcess([], 0, payload)
+                     for payload in (json.dumps(changed).encode(), original)]
 
         with patch.object(p, "release", return_value={"id": 88, "draft": False, "prerelease": False, "immutable": True}), \
                 patch.object(p, "release_assets", return_value=assets), \
-                patch.object(p, "binary", side_effect=download), \
+                patch.object(p.subprocess, "run", side_effect=responses) as run, \
                 patch.object(p, "tag_sha", return_value=SOURCE), \
-                patch.object(p, "pages", return_value=[artifact]), \
+                patch.object(p, "pages", return_value=[self.artifact(original)]), \
                 patch.object(p, "api", side_effect=self.trusted_api), \
                 self.assertRaisesRegex(ValueError, "differs from original"):
             p.load(REPO, "aur", "", "v1.2.3", self.work / "recovered", DISPATCH)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["gh", "api", "-H", "Accept: application/octet-stream", f"repos/{REPO}/releases/assets/{assets[p.MANIFEST]['id']}"],
+            ["gh", "api", "-H", "Accept: application/json", f"repos/{REPO}/actions/artifacts/77/zip"],
+        ])
 
     def test_expired_artifact_does_not_block_durable_recovery(self):
         artifact = {"id": 77, "name": "release-candidate-123-2", "expired": True,
