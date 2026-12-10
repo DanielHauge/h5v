@@ -247,6 +247,13 @@ jobs:
       cancel-in-progress: false
       queue: max
     steps:
+      # The Pages action needs a Git repository at the workspace root.
+      # Initialize it before the nested checkout so it cannot clean trusted/.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: .
+          persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}

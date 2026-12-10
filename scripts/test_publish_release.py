@@ -1387,16 +1387,22 @@ class SiteAndWorkflowTests(Fixture):
         ):
             self.assertIn(gate, jobs["load"])
         for name, job in jobs.items():
-            checkout_inputs = re.findall(
-                r"(?m)^      - uses: actions/checkout@[^\n]+\n"
+            checkouts = list(re.finditer(
+                r"(?m)^      - uses: actions/checkout@([^\s#]+)[^\n]*\n"
                 r"^        with:[ \t]*(?:#[^\n]*)?\n((?:^          [^\n]*\n)+)", job
-            )
-            self.assertEqual(len(checkout_inputs), 1, name)
-            for key, value in (("ref", "${{ github.sha }}"), ("persist-credentials", "false")):
-                actual = re.findall(
-                    rf"(?m)^          {key}:[ \t]*(.*?)(?:[ \t]+#[^\n]*)?[ \t]*$", checkout_inputs[0]
-                )
-                self.assertEqual(actual, [value], name)
+            ))
+            paths = [".", "trusted"] if name == "site" else ["trusted"]
+            self.assertEqual(len(checkouts), len(paths), name)
+            if name == "site":
+                self.assertEqual(checkouts[0].start(), re.search(r"(?m)^      - ", job).start())
+                self.assertRegex(checkouts[0][1], r"\A[0-9a-f]{40}\Z")
+                self.assertEqual(checkouts[0][1], checkouts[1][1])
+            for checkout, path in zip(checkouts, paths):
+                for key, value in (("ref", "${{ github.sha }}"), ("persist-credentials", "false"), ("path", path)):
+                    actual = re.findall(
+                        rf"(?m)^          {key}:[ \t]*(.*?)(?:[ \t]+#[^\n]*)?[ \t]*$", checkout[2]
+                    )
+                    self.assertEqual(actual, [value], f"{name} checkout to {path}: {key}")
             self.assertNotIn("github.event.workflow_run.head_sha", job)
             if name != "github":
                 self.assertNotIn("RELEASE_PROMOTION_TOKEN", job)
@@ -1437,6 +1443,17 @@ class SiteAndWorkflowTests(Fixture):
         self.assertNotIn("contents: write", jobs["crates"])
         self.assertIn("refs/heads/main", jobs["load"])
         self.assertLess(jobs["site"].index("publish_release.py site-inputs"), jobs["site"].index("check_site.sh"))
+        deploy = re.search(
+            r"(?ms)^        uses: JamesIves/github-pages-deploy-action@[^\n]+\n(.*?)(?=^      - |\Z)",
+            jobs["site"],
+        )
+        self.assertIsNotNone(deploy, "site must deploy with the Pages action")
+        self.assertRegex(deploy[1], r"(?m)^          folder: trusted/public$")
+        self.assertRegex(
+            jobs["site"][:deploy.start()],
+            r'(?m)^          python3 trusted/scripts/publish_release\.py site \\\n'
+            r'^            --inputs "\$RUNNER_TEMP/release-inputs" --public trusted/public$',
+        )
 
 
 if __name__ == "__main__":
